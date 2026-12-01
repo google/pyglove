@@ -2047,6 +2047,7 @@ def from_json(
     root_path: Optional[utils.KeyPath] = None,
     value_spec: Optional[pg_typing.ValueSpec] = None,
     trusted: bool = True,
+    allowed_types: Optional[Tuple[Type[Any], ...]] = None,
     **kwargs,
 ) -> Any:
   """Deserializes a (maybe) symbolic value from JSON value.
@@ -2088,6 +2089,10 @@ def from_json(
       opaque-object pickle) is allowed. If False, the input is treated as
       untrusted so symbol resolution is restricted to the registry allowlist
       only and opaque-object pickle is disabled. See b/522141119.
+    allowed_types: An optional tuple of types. If not None, the input is treated
+      as untrusted (as with `trusted=False`) and every deserialized
+      `pg.JSONConvertible` class must be a subclass of one of these types.
+      Shared object references (`__context__`) are rejected with TypeError.
     **kwargs: Allow passing through keyword arguments to from_json of specific
       types.
 
@@ -2098,35 +2103,80 @@ def from_json(
     * symbolic.Object for dict with '_type' property.
     * value itself.
   """
-  assert Symbolic.DictType is not None
   if isinstance(json_value, Symbolic):
     return json_value
 
+  if (
+      trusted
+      and allowed_types is None
+      and not utils.json_conversion.is_untrusted_deserialization()
+  ):
+    return _from_json(
+        json_value,
+        context=context,
+        auto_symbolic=auto_symbolic,
+        auto_import=auto_import,
+        convert_unknown=convert_unknown,
+        allow_partial=allow_partial,
+        root_path=root_path,
+        value_spec=value_spec,
+        trusted=True,
+        allowed_types=None,
+        **kwargs,
+    )
+
   # Security umbrella (b/522141119): under `trusted=False`, restrict symbol
   # resolution to the registry allowlist only (force `auto_import=False`) and
-  # disable opaque-object pickle. Re-enter once inside the hardened
-  # opaque-pickle scope (via the private `_hardened_scope` marker, mirroring the
-  # existing `_typename_resolved` convention) so the scope spans the whole
-  # recursive deserialization.
-  hardened = kwargs.pop('_hardened_scope', False)
+  # disable opaque-object pickle. The `deserialization_guard` scope is
+  # inherited by nested calls (together with any `allowed_types`), so it spans
+  # the whole recursive deserialization.
+  with utils.json_conversion.deserialization_guard(
+      trusted, allowed_types
+  ) as (trusted, allowed_types):
+    return _from_json(
+        json_value,
+        context=context,
+        auto_symbolic=auto_symbolic,
+        auto_import=auto_import,
+        convert_unknown=convert_unknown,
+        allow_partial=allow_partial,
+        root_path=root_path,
+        value_spec=value_spec,
+        trusted=trusted,
+        allowed_types=allowed_types,
+        **kwargs,
+    )
+
+
+def _from_json(
+    json_value: Any,
+    *,
+    context: Optional[utils.JSONConversionContext],
+    auto_symbolic: bool,
+    auto_import: bool,
+    convert_unknown: bool,
+    allow_partial: bool,
+    root_path: Optional[utils.KeyPath],
+    value_spec: Optional[pg_typing.ValueSpec],
+    trusted: bool,
+    allowed_types: Optional[Tuple[Type[Any], ...]],
+    **kwargs,
+) -> Any:
+  """Implements `from_json` within an entered `deserialization_guard` scope."""
+  assert Symbolic.DictType is not None
   if not trusted:
     auto_import = False
-    if not hardened:
-      with utils.json_conversion.enable_opaque_pickle(False):
-        return from_json(
-            json_value,
-            context=context,
-            auto_symbolic=auto_symbolic,
-            auto_import=False,
-            convert_unknown=convert_unknown,
-            allow_partial=allow_partial,
-            root_path=root_path,
-            value_spec=value_spec,
-            trusted=False,
-            _hardened_scope=True,
-            **kwargs,
-        )
+    convert_unknown = False
 
+  if (
+      allowed_types is not None
+      and isinstance(json_value, dict)
+      and utils.JSONConvertible.CONTEXT_KEY in json_value
+  ):
+    raise TypeError(
+        f'Shared object references ({utils.JSONConvertible.CONTEXT_KEY}) are '
+        'disallowed when allowed_types is set.'
+    )
   if context is None:
     if (isinstance(json_value, dict) and (
         context_node := json_value.get(utils.JSONConvertible.CONTEXT_KEY))):
@@ -2134,6 +2184,8 @@ def from_json(
           context_node,
           auto_import=auto_import,
           convert_unknown=convert_unknown,
+          trusted=trusted,
+          allowed_types=allowed_types,
           **kwargs
       )
       json_value = json_value[utils.JSONConvertible.ROOT_VALUE_KEY]
@@ -2143,7 +2195,11 @@ def from_json(
   typename_resolved = kwargs.pop('_typename_resolved', False)
   if not typename_resolved:
     json_value = utils.json_conversion.resolve_typenames(
-        json_value, auto_import, convert_unknown, trusted=trusted
+        json_value,
+        auto_import,
+        convert_unknown,
+        trusted=trusted,
+        allowed_types=allowed_types,
     )
 
   def _load_child(k, v):
@@ -2153,6 +2209,8 @@ def from_json(
         _typename_resolved=True,
         allow_partial=allow_partial,
         context=context,
+        trusted=trusted,
+        allowed_types=allowed_types,
         **kwargs,
     )
 
@@ -2180,6 +2238,8 @@ def from_json(
         value_spec=value_spec,
         root_path=root_path,
         allow_partial=allow_partial,
+        trusted=trusted,
+        allowed_types=allowed_types,
         **kwargs,
     )
   elif isinstance(json_value, dict):
@@ -2199,6 +2259,8 @@ def from_json(
             value_spec=value_spec,
             root_path=root_path,
             allow_partial=allow_partial,
+            trusted=trusted,
+            allowed_types=allowed_types,
             **kwargs,
         )
     return utils.from_json(
@@ -2207,6 +2269,8 @@ def from_json(
         _typename_resolved=True,
         root_path=root_path,
         allow_partial=allow_partial,
+        trusted=trusted,
+        allowed_types=allowed_types,
         **kwargs,
     )
   return json_value
@@ -2222,6 +2286,7 @@ def from_json_str(
     root_path: Optional[utils.KeyPath] = None,
     value_spec: Optional[pg_typing.ValueSpec] = None,
     trusted: bool = True,
+    allowed_types: Optional[Tuple[Type[Any], ...]] = None,
     **kwargs,
 ) -> Any:
   """Deserialize (maybe) symbolic object from JSON string.
@@ -2260,6 +2325,10 @@ def from_json_str(
       and opaque-object pickle are allowed. If False, the input is treated as
       untrusted so symbol resolution is restricted to the registry allowlist
       only and opaque-object pickle is disabled. See b/522141119.
+    allowed_types: An optional tuple of types. If not None, the input is treated
+      as untrusted (as with `trusted=False`) and every deserialized
+      `pg.JSONConvertible` class must be a subclass of one of these types.
+      Shared object references (`__context__`) are rejected with TypeError.
     **kwargs: Additional keyword arguments that will be passed to
       ``pg.from_json``.
 
@@ -2290,6 +2359,7 @@ def from_json_str(
       root_path=root_path,
       value_spec=value_spec,
       trusted=trusted,
+      allowed_types=allowed_types,
       **kwargs,
   )
 
@@ -2398,6 +2468,8 @@ def load(path: str, *args, **kwargs) -> Any:
   Returns:
     Return value from the global load handler.
   """
+  if utils.json_conversion.is_untrusted_deserialization():
+    raise TypeError('pg.load is disabled under trusted=False.')
   load_handler = flags.get_load_handler() or default_load_handler
   value = load_handler(path, *args, **kwargs)
   if flags.is_tracking_origin() and isinstance(value, Symbolic):

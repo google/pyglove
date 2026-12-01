@@ -212,6 +212,10 @@ class JSONConvertible(metaclass=abc.ABCMeta):
   # for deserialization. Subclass can override.
   auto_register = True
 
+  # Class property that indicates whether the class may be deserialized under
+  # `trusted=False`. Subclass can override.
+  allow_untrusted = True
+
   @classmethod
   def from_json(cls, json_value: JSONValueType, **kwargs) -> 'JSONConvertible':
     """Creates an instance of this class from a plain Python value.
@@ -384,7 +388,7 @@ def _type_name(
 # is isolated per-thread and per-async-context. This is security-critical:
 # `enable_opaque_pickle(False)` is used as a hardening guard by multi-threaded
 # untrusted callers (e.g. the Vertex JMS server) and by the `trusted=False`
-# `_hardened_scope` below. A plain module global would let a concurrent
+# `deserialization_guard` below. A plain module global would let a concurrent
 # `enable_opaque_pickle(True)` / trusted=True deserialization on another thread
 # re-enable opaque pickle mid-flight and defeat the guard (b/522141119). A
 # ContextVar gives each thread/context its own value (default True for backward
@@ -444,6 +448,143 @@ def _opaque_pickle_scope(enable: bool) -> Iterator[None]:
     _opaque_pickle_enabled.reset(token)
 
 
+_untrusted_deserialization: 'contextvars.ContextVar[bool]' = (
+    contextvars.ContextVar('_untrusted_deserialization', default=False)
+)
+_allowed_deserialization_types: (
+    'contextvars.ContextVar[Tuple[Tuple[Type[Any], ...], ...]]'
+) = contextvars.ContextVar('_allowed_deserialization_types', default=())
+
+
+def is_untrusted_deserialization() -> bool:
+  """Returns True if called within an untrusted deserialization scope."""
+  return _untrusted_deserialization.get()
+
+
+@contextlib.contextmanager
+def deserialization_guard(
+    trusted: bool,
+    allowed_types: Optional[Tuple[Type[Any], ...]],
+) -> Iterator[Tuple[bool, Optional[Tuple[Type[Any], ...]]]]:
+  """Context manager that enters the (un)trusted deserialization scope.
+
+  An untrusted scope is sticky: once entered (via `trusted=False` or a non-None
+  `allowed_types`), nested scopes stay untrusted, keep opaque-object pickle
+  disabled and keep enforcing every active `allowed_types` group.
+
+  Args:
+    trusted: Whether the caller treats the input as trusted.
+    allowed_types: An optional tuple of types that deserialized
+      `pg.JSONConvertible` classes must subclass. If not None, the input is
+      treated as untrusted.
+
+  Returns:
+    A context manager that yields a tuple of (effective `trusted`, effective
+    `allowed_types`) for the current scope.
+  """
+  active_groups = _allowed_deserialization_types.get()
+  if allowed_types is not None:
+    group = tuple(allowed_types)
+    if not active_groups or active_groups[-1] != group:
+      active_groups = active_groups + (group,)
+  effective_trusted = (
+      trusted
+      and allowed_types is None
+      and not _untrusted_deserialization.get()
+      and not active_groups
+  )
+  effective_allowed = active_groups[-1] if active_groups else None
+  untrusted_token = _untrusted_deserialization.set(not effective_trusted)
+  allowed_token = _allowed_deserialization_types.set(active_groups)
+  pickle_token = (
+      _opaque_pickle_enabled.set(False) if not effective_trusted else None
+  )
+  try:
+    yield effective_trusted, effective_allowed
+  finally:
+    if pickle_token is not None:
+      _opaque_pickle_enabled.reset(pickle_token)
+    _allowed_deserialization_types.reset(allowed_token)
+    _untrusted_deserialization.reset(untrusted_token)
+
+
+def _validate_resolved_class(
+    cls: Type[Any],
+    type_name: str,
+    trusted: bool,
+) -> None:
+  """Checks that a resolved class may be deserialized in the current scope.
+
+  Args:
+    cls: The class resolved from `type_name`.
+    type_name: The `_type` value that `cls` is resolved from.
+    trusted: Whether the input is trusted.
+
+  Raises:
+    TypeError: If `cls` is disallowed under `trusted=False` or is not a
+      subclass of every active `allowed_types` group.
+  """
+  if not trusted:
+    if not issubclass(cls, JSONConvertible) or not cls.allow_untrusted:
+      raise TypeError(
+          f'Type {type_name!r} ({cls}) is disallowed under trusted=False.'
+      )
+  for group in _allowed_deserialization_types.get():
+    if not issubclass(cls, group):
+      raise TypeError(
+          f'Type {type_name!r} ({cls}) is not in allowed_types under '
+          'trusted=False.'
+      )
+
+
+class _ResolvedFactory:
+  """A `_type` factory resolved by `resolve_typenames`.
+
+  It records the resolved class (if any) so the factory can be re-validated
+  against the deserialization scope in which it is invoked.
+  """
+
+  def __init__(
+      self,
+      fn: Callable[..., Any],
+      cls: Optional[Type[Any]],
+      type_name: str,
+  ) -> None:
+    """Initializes the instance.
+
+    Args:
+      fn: The factory function that creates the value from a JSON dict.
+      cls: The resolved class, or None for symbol (`type`, `function`,
+        `method`) or unknown-object factories.
+      type_name: The `_type` value that the factory is resolved from.
+    """
+    self.fn = fn
+    self.cls = cls
+    self.type_name = type_name
+
+  def validate(self, trusted: bool) -> None:
+    """Checks that the factory may be invoked under `trusted`.
+
+    Args:
+      trusted: Whether the input is trusted.
+
+    Raises:
+      TypeError: If the factory is disallowed under `trusted`.
+    """
+    if self.cls is not None:
+      _validate_resolved_class(self.cls, self.type_name, trusted)
+    elif not trusted:
+      raise TypeError(
+          f'Symbol resolution of _type={self.type_name!r} is disabled under '
+          'trusted=False.'
+      )
+
+  def __call__(self, *args: Any, **kwargs: Any) -> Any:
+    """Validates against the current scope and invokes the factory."""
+    self.validate(not is_untrusted_deserialization())
+    return self.fn(*args, **kwargs)
+
+
 class _OpaqueObject(JSONConvertible):
   """An JSON converter for opaque Python objects."""
 
@@ -452,6 +593,7 @@ class _OpaqueObject(JSONConvertible):
   # prevents attackers from crafting malicious JSON that triggers pickle
   # deserialization via pg.from_json / pg.load.
   auto_register = False
+  allow_untrusted = False
 
   def __init__(self, value: Any, encoded: bool = False):
     if encoded:
@@ -521,6 +663,8 @@ class JSONConversionContext(JSONConvertible):
   serialized only once. During deserialization, the object is created just once
   and shared among all references.
   """
+
+  allow_untrusted = False
 
   @dataclasses.dataclass
   class ObjectEntry:
@@ -766,6 +910,7 @@ def from_json(
     auto_import: bool = True,
     convert_unknown: bool = False,
     trusted: bool = True,
+    allowed_types: Optional[Tuple[Type[Any], ...]] = None,
     **kwargs,
 ) -> Any:
   """Deserializes a (maybe) JSONConvertible value from JSON value.
@@ -789,31 +934,72 @@ def from_json(
       opaque-object pickle) is allowed. If False, the input is treated as
       untrusted so symbol resolution is restricted to the registry allowlist
       only and opaque-object pickle is disabled. See b/522141119.
+    allowed_types: An optional tuple of types. If not None, the input is treated
+      as untrusted (as with `trusted=False`) and every deserialized
+      `pg.JSONConvertible` class must be a subclass of one of these types.
+      Shared object references (`__context__`) are rejected with TypeError.
     **kwargs: Keyword arguments that will be passed to JSONConvertible.__init__.
 
   Returns:
     Deserialized value.
   """
+  if (
+      trusted
+      and allowed_types is None
+      and not _untrusted_deserialization.get()
+  ):
+    return _from_json(
+        json_value,
+        context=context,
+        auto_import=auto_import,
+        convert_unknown=convert_unknown,
+        trusted=True,
+        allowed_types=None,
+        **kwargs,
+    )
   # Security umbrella (b/522141119): under `trusted=False`, restrict symbol
   # resolution to the registry allowlist only (force `auto_import=False`, which
-  # blocks the `_load_symbol` fallback) and disable opaque-object pickle. We
-  # re-enter once inside the hardened opaque-pickle scope (via the private
-  # `_hardened_scope` marker, mirroring the existing `_typename_resolved`
-  # convention) so the scope spans the whole recursive deserialization.
-  hardened = kwargs.pop('_hardened_scope', False)
+  # blocks the `_load_symbol` fallback) and disable opaque-object pickle. The
+  # `deserialization_guard` scope is inherited by nested calls (together with
+  # any `allowed_types`), so it spans the whole recursive deserialization.
+  with deserialization_guard(trusted, allowed_types) as (
+      trusted,
+      allowed_types,
+  ):
+    return _from_json(
+        json_value,
+        context=context,
+        auto_import=auto_import,
+        convert_unknown=convert_unknown,
+        trusted=trusted,
+        allowed_types=allowed_types,
+        **kwargs,
+    )
+
+
+def _from_json(
+    json_value: JSONValueType,
+    *,
+    context: Optional[JSONConversionContext],
+    auto_import: bool,
+    convert_unknown: bool,
+    trusted: bool,
+    allowed_types: Optional[Tuple[Type[Any], ...]],
+    **kwargs,
+) -> Any:
+  """Implements `from_json` within an entered `deserialization_guard` scope."""
   if not trusted:
     auto_import = False
-    if not hardened:
-      with enable_opaque_pickle(False):
-        return from_json(
-            json_value,
-            context=context,
-            auto_import=False,
-            convert_unknown=convert_unknown,
-            trusted=False,
-            _hardened_scope=True,
-            **kwargs,
-        )
+    convert_unknown = False
+  if (
+      allowed_types is not None
+      and isinstance(json_value, dict)
+      and JSONConvertible.CONTEXT_KEY in json_value
+  ):
+    raise TypeError(
+        f'Shared object references ({JSONConvertible.CONTEXT_KEY}) are '
+        'disallowed when allowed_types is set.'
+    )
   if context is None:
     if (isinstance(json_value, dict)
         and (context_node := json_value.get(JSONConvertible.CONTEXT_KEY))):
@@ -821,6 +1007,8 @@ def from_json(
           context_node,
           auto_import=auto_import,
           convert_unknown=convert_unknown,
+          trusted=trusted,
+          allowed_types=allowed_types,
           **kwargs
       )
       json_value = json_value[JSONConvertible.ROOT_VALUE_KEY]
@@ -834,10 +1022,18 @@ def from_json(
         auto_import=auto_import,
         convert_unknown=convert_unknown,
         trusted=trusted,
+        allowed_types=allowed_types,
     )
 
   def child_from(v):
-    return from_json(v, context=context, _typename_resolved=True, **kwargs)
+    return from_json(
+        v,
+        context=context,
+        trusted=trusted,
+        allowed_types=allowed_types,
+        _typename_resolved=True,
+        **kwargs,
+    )
 
   if isinstance(json_value, list):
     if json_value and json_value[0] == JSONConvertible.TUPLE_MARKER:
@@ -855,6 +1051,10 @@ def from_json(
     if JSONConvertible.TYPE_NAME_KEY not in json_value:
       return {k: child_from(v) for k, v in json_value.items()}
     factory_fn = json_value.pop(JSONConvertible.TYPE_NAME_KEY)
+    if not trusted and not isinstance(factory_fn, _ResolvedFactory):
+      raise TypeError(
+          'Unresolved _type factory is disallowed under trusted=False.'
+      )
     assert factory_fn is not None
     return factory_fn(json_value, context=context, **kwargs)
   return json_value
@@ -909,6 +1109,7 @@ def resolve_typenames(
     auto_import: bool = True,
     convert_unknown: bool = False,
     trusted: bool = True,
+    allowed_types: Optional[Tuple[Type[Any], ...]] = None,
 ) -> JSONValueType:
   """Inplace resolves the "_type" keys with their factories in a JSON tree.
 
@@ -921,21 +1122,55 @@ def resolve_typenames(
     trusted: If False (untrusted input), the `function`/`method`/`type` symbol
       resolvers are rejected and `auto_import` is forced off so only the
       registry allowlist is used. See b/522141119.
+    allowed_types: An optional tuple of types. If not None, the input is treated
+      as untrusted (as with `trusted=False`) and every resolved
+      `pg.JSONConvertible` class must be a subclass of one of these types.
 
   Returns:
     The resolved JSON tree.
   """
+  with deserialization_guard(trusted, allowed_types) as (trusted, _):
+    return _resolve_typenames(
+        json_value,
+        auto_import=auto_import,
+        convert_unknown=convert_unknown,
+        trusted=trusted,
+    )
+
+
+def _resolve_typenames(
+    json_value: JSONValueType,
+    *,
+    auto_import: bool,
+    convert_unknown: bool,
+    trusted: bool,
+) -> JSONValueType:
+  """Implements `resolve_typenames` within a `deserialization_guard` scope."""
   if not trusted:
     # Untrusted input: never import arbitrary modules/symbols; registry only.
     auto_import = False
+    convert_unknown = False
 
   def _resolve_typename(v: Dict[str, Any]) -> bool:
     """Returns True if the subtree is resolved for the first time."""
     if JSONConvertible.TYPE_NAME_KEY not in v:
       return True
-    if not isinstance(v[JSONConvertible.TYPE_NAME_KEY], str):
-      return False
+    raw_type = v[JSONConvertible.TYPE_NAME_KEY]
+    if isinstance(raw_type, _ResolvedFactory):
+      raw_type.validate(trusted)
+      # Under trusted=False, also revisit the subtree to re-validate it.
+      return not trusted
+    if not isinstance(raw_type, str):
+      if callable(raw_type) and trusted:
+        return False
+      raise TypeError(f'Invalid _type {raw_type!r} under trusted={trusted}.')
     type_name = v[JSONConvertible.TYPE_NAME_KEY]
+    if type_name in ('type', 'function', 'method') and not trusted:
+      raise TypeError(
+          f'Symbol resolution of _type={type_name!r} is disabled under '
+          'trusted=False.'
+      )
+    cls = None
     if type_name == 'type':
       factory_fn = _type_from_json(convert_unknown, trusted=trusted)
     elif type_name == 'function':
@@ -983,11 +1218,16 @@ def resolve_typenames(
           json_value = _resolve_shared_refs(json_value, kwargs.get('context'))
           return unknown_object_cls(type_name=type_name, **json_value)  # pyrefly: ignore[not-callable, unexpected-keyword]
 
-        v[JSONConvertible.TYPE_NAME_KEY] = _factory_fn
+        v[JSONConvertible.TYPE_NAME_KEY] = _ResolvedFactory(
+            _factory_fn, None, type_name
+        )
         return True
-      assert factory_fn is not None
+      assert cls is not None and factory_fn is not None
+      _validate_resolved_class(cls, type_name, trusted)
 
-    v[JSONConvertible.TYPE_NAME_KEY] = factory_fn
+    v[JSONConvertible.TYPE_NAME_KEY] = _ResolvedFactory(
+        factory_fn, cls, type_name
+    )
     return True
 
   def _visit(v) -> None:

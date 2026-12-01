@@ -13,6 +13,8 @@
 # limitations under the License.
 import copy
 import inspect
+import os
+import tempfile
 from typing import Any
 import unittest
 
@@ -187,6 +189,148 @@ class HtmlTreeViewExtensionTest(unittest.TestCase):
       self.assertEqual(
           v.to_html(collapse_level=None).content.count('open'), 4
       )
+
+
+class _Point(Object):
+  x: int
+  y: int = 0
+
+
+class _Point3D(_Point):
+  z: int = 0
+
+
+class _Label(Object):
+  name: str
+
+
+class _LoadOnDeserialize(utils.JSONConvertible):
+
+  def __init__(self, path):
+    self.path = path
+
+  @classmethod
+  def from_json(cls, json_value, **kwargs):
+    del kwargs
+    return base.load(json_value['path'])
+
+  def to_json(self, **kwargs):
+    return self.to_json_dict({'path': self.path}, **kwargs)
+
+
+class _UntrustedScopeProbe(utils.JSONConvertible):
+
+  @classmethod
+  def from_json(cls, json_value, **kwargs):
+    del json_value, kwargs
+    return utils.json_conversion.is_untrusted_deserialization()
+
+  def to_json(self, **kwargs):
+    return self.to_json_dict({}, **kwargs)
+
+
+class UntrustedFromJsonTest(unittest.TestCase):
+
+  def test_untrusted_round_trips_object(self):
+    value = Dict(p=_Point(1, 2), label=_Label('a'))
+    self.assertEqual(
+        base.from_json_str(base.to_json_str(value), trusted=False), value
+    )
+
+  def test_trusted_default_round_trips_object(self):
+    value = Dict(p=_Point(1, 2), label=_Label('a'))
+    self.assertEqual(base.from_json_str(base.to_json_str(value)), value)
+
+  def test_untrusted_rejects_value_spec(self):
+    with self.assertRaisesRegex(TypeError, 'disallowed under trusted=False'):
+      base.from_json(base.to_json(pg_typing.Int(min_value=0)), trusted=False)
+
+  def test_untrusted_rejects_field(self):
+    field = pg_typing.Field('x', pg_typing.Int())
+    with self.assertRaisesRegex(TypeError, 'disallowed under trusted=False'):
+      base.from_json(base.to_json(field), trusted=False)
+
+  def test_untrusted_rejects_function(self):
+    with self.assertRaisesRegex(TypeError, 'trusted=False'):
+      base.from_json_str(
+          '{"f": {"_type": "function", "name": "os.system"}}', trusted=False
+      )
+
+  def test_allowed_types_accepts_subclass(self):
+    value = _Point3D(1, 2, 3)
+    self.assertEqual(
+        base.from_json_str(base.to_json_str(value), allowed_types=(_Point,)),
+        value,
+    )
+
+  def test_allowed_types_rejects_unrelated_object(self):
+    with self.assertRaisesRegex(TypeError, 'not in allowed_types'):
+      base.from_json_str(
+          base.to_json_str(_Label('a')), allowed_types=(_Point,)
+      )
+
+  def test_empty_allowed_types_rejects_object(self):
+    with self.assertRaisesRegex(TypeError, 'not in allowed_types'):
+      base.from_json_str(
+          base.to_json_str(_Point(1)), trusted=False, allowed_types=()
+      )
+
+  def test_empty_allowed_types_accepts_plain_json(self):
+    self.assertEqual(
+        base.from_json_str(
+            '{"a": {"b": null, "c": 1.5}, "d": "e"}',
+            trusted=False,
+            allowed_types=(),
+        ),
+        {'a': {'b': None, 'c': 1.5}, 'd': 'e'},
+    )
+
+  def test_allowed_types_rejects_shared_references(self):
+    json_str = (
+        '{"__context__": {"shared_objects": [{"x": 1}, {"c": {"__ref__": 0},'
+        ' "d": {"__ref__": 0}}]}, "__root__": {"a": {"__ref__": 1}, "b":'
+        ' {"__ref__": 1}}}'
+    )
+    for allowed_types in [(_Point,), ()]:
+      with self.subTest(allowed_types=allowed_types):
+        with self.assertRaisesRegex(TypeError, '^Shared object references'):
+          base.from_json_str(
+              json_str, trusted=False, allowed_types=allowed_types
+          )
+    shared = {'c': {'x': 1}, 'd': {'x': 1}}
+    expected = {'a': shared, 'b': shared}
+    for trusted in [False, True]:
+      with self.subTest(trusted=trusted):
+        self.assertEqual(
+            base.from_json_str(json_str, trusted=trusted), expected
+        )
+
+  def test_trusted_fast_path_stays_trusted(self):
+    json_str = base.to_json_str(
+        {'probe': _UntrustedScopeProbe(), 'p': _Point(1)}
+    )
+    self.assertEqual(
+        base.from_json_str(json_str), {'probe': False, 'p': _Point(1)}
+    )
+    self.assertEqual(
+        base.from_json_str(json_str, trusted=False),
+        {'probe': True, 'p': _Point(1)},
+    )
+    self.assertFalse(utils.json_conversion.is_untrusted_deserialization())
+
+  def _load_payload(self):
+    tmp_dir = tempfile.TemporaryDirectory()
+    self.addCleanup(tmp_dir.cleanup)
+    path = os.path.join(tmp_dir.name, 'point.json')
+    base.save(_Point(1, 2), path)
+    return base.to_json_str(_LoadOnDeserialize(path))
+
+  def test_untrusted_disables_load(self):
+    with self.assertRaisesRegex(TypeError, 'pg.load is disabled'):
+      base.from_json_str(self._load_payload(), trusted=False)
+
+  def test_trusted_allows_load(self):
+    self.assertEqual(base.from_json_str(self._load_payload()), _Point(1, 2))
 
 
 if __name__ == '__main__':

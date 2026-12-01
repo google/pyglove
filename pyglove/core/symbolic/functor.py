@@ -80,6 +80,8 @@ class Functor(pg_object.Object, utils.Functor):
   # Allow assignment on symbolic attributes.
   allow_symbolic_assignment = True
 
+  allow_untrusted = False
+
   # Key for storing override members during call.
   _TLS_OVERRIDE_MEMBERS_KEY = '__override_members__'
 
