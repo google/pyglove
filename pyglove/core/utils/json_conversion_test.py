@@ -18,6 +18,7 @@ import copy
 import marshal
 import os
 import pickle
+import threading
 import typing
 import unittest
 from pyglove.core.symbolic import unknown_symbols
@@ -899,6 +900,132 @@ class TrustedDeserializationTest(unittest.TestCase):
     # Backward-compatibility guarantee: the default must remain trusted=True.
     payload = {'_type': 'function', 'name': 'os.getpid'}
     self.assertIs(json_conversion.from_json(dict(payload)), os.getpid)
+
+  # --- (e) __context__ shared_objects and recursive deserialization ---
+
+  def test_trusted_false_blocks_gadget_in_context_shared_objects(self):
+    for kind, name in (
+        ('function', 'os.system'),
+        ('method', 'os.system'),
+        ('type', 'posix.system'),
+    ):
+      payload = {
+          '__context__': {
+              'shared_objects': [
+                  {'_type': kind, 'name': name},
+              ],
+          },
+          '__root__': {'__ref__': 0},
+      }
+      with self.subTest(kind=kind):
+        with self.assertRaisesRegex(TypeError, 'trusted=False'):
+          json_conversion.from_json(copy.deepcopy(payload), trusted=False)
+
+  def test_trusted_false_blocks_auto_import_in_context_shared_objects(self):
+    payload = {
+        '__context__': {
+            'shared_objects': [
+                {'_type': 'this.module.does.not.exist.SomeClass'},
+            ],
+        },
+        '__root__': {'__ref__': 0},
+    }
+    with self.assertRaises(TypeError):
+      json_conversion.from_json(copy.deepcopy(payload), trusted=False)
+
+  def test_trusted_false_blocks_nested_context_shared_objects(self):
+    payload = {
+        '__context__': {
+            'shared_objects': [
+                'placeholder',
+                {
+                    '__context__': {
+                        'shared_objects': [
+                            {'_type': 'function', 'name': 'os.system'},
+                        ],
+                    },
+                    '__root__': {'__ref__': 0},
+                },
+            ],
+        },
+        '__root__': {'__ref__': 1},
+    }
+    with self.assertRaisesRegex(TypeError, 'trusted=False'):
+      json_conversion.from_json(copy.deepcopy(payload), trusted=False)
+
+  def test_trusted_false_preserves_legitimate_context_shared_objects(self):
+    shared = _TrustRegistered(42)
+    d = json_conversion.to_json([shared, shared])
+    self.assertIn('__context__', d)
+    loaded = json_conversion.from_json(copy.deepcopy(d), trusted=False)
+    self.assertEqual(loaded, [shared, shared])
+    self.assertIs(loaded[0], loaded[1])
+
+  def test_trusted_false_persists_across_recursive_from_json_without_arg(self):
+    class _DelegatingRegistered(json_conversion.JSONConvertible):
+      """Registered class whose from_json invokes from_json without trusted."""
+
+      __serialization_key__ = '_test_delegating_registered'
+
+      def __init__(self, inner):
+        self.inner = inner
+
+      def to_json(self, **kwargs):
+        return self.to_json_dict({'inner': self.inner}, **kwargs)
+
+      @classmethod
+      def from_json(cls, json_value, **kwargs):
+        # Deliberately constructs a fresh payload dict and omits `trusted`.
+        del kwargs
+        return cls(
+            json_conversion.from_json(
+                {'_type': 'function', 'name': json_value['target']}
+            )
+        )
+
+    payload = {
+        '_type': _DelegatingRegistered.__serialization_key__,
+        'target': 'os.system',
+    }
+    with self.assertRaisesRegex(TypeError, 'trusted=False'):
+      json_conversion.from_json(dict(payload), trusted=False)
+
+  def test_trusted_false_blocks_opaque_pickle_in_context_shared_objects(self):
+    opaque_dict = json_conversion.to_json(X(1))
+    payload = {
+        '__context__': {
+            'shared_objects': [opaque_dict],
+        },
+        '__root__': {'__ref__': 0},
+    }
+    with self.assertRaises(TypeError):
+      json_conversion.from_json(copy.deepcopy(payload), trusted=False)
+
+  def test_untrusted_scope_is_isolated_across_threads(self):
+    entered = threading.Event()
+    proceed = threading.Event()
+    other_thread_results = []
+
+    def _other_thread():
+      entered.wait(timeout=5)
+      other_thread_results.append(
+          json_conversion.from_json({'_type': 'function', 'name': 'os.getpid'})
+      )
+      proceed.set()
+
+    t = threading.Thread(target=_other_thread)
+    t.start()
+    try:
+      with json_conversion.untrusted_deserialization_scope():
+        entered.set()
+        proceed.wait(timeout=5)
+        self.assertFalse(json_conversion.is_trusted_deserialization())
+        with self.assertRaisesRegex(TypeError, 'trusted=False'):
+          json_conversion.from_json({'_type': 'function', 'name': 'os.getpid'})
+    finally:
+      t.join(timeout=5)
+    self.assertEqual(other_thread_results, [os.getpid])
+    self.assertTrue(json_conversion.is_trusted_deserialization())
 
 
 if __name__ == '__main__':

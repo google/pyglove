@@ -444,6 +444,38 @@ def _opaque_pickle_scope(enable: bool) -> Iterator[None]:
     _opaque_pickle_enabled.reset(token)
 
 
+# Flag gating trusted symbol resolution (function/method/type resolvers and
+# auto_import) during JSON deserialization. Backed by a ContextVar for the same
+# per-thread/per-task isolation reasons as `_opaque_pickle_enabled` above, and
+# so an untrusted (`trusted=False`) scope cannot be escaped via `__context__`
+# `shared_objects` or recursive `from_json` calls that omit `trusted`.
+_trusted_deserialization: 'contextvars.ContextVar[bool]' = (
+    contextvars.ContextVar('_trusted_deserialization', default=True)
+)
+
+
+def is_trusted_deserialization() -> bool:
+  """Returns whether the current deserialization scope allows trusted symbols."""
+  return _trusted_deserialization.get()
+
+
+def is_opaque_pickle_enabled() -> bool:
+  """Returns whether opaque-object pickle deserialization is enabled in scope."""
+  return _opaque_pickle_enabled.get()
+
+
+@contextlib.contextmanager
+def untrusted_deserialization_scope() -> Iterator[None]:
+  """Disables symbol resolution, auto_import, and opaque pickle in scope."""
+  pickle_token = _opaque_pickle_enabled.set(False)
+  trusted_token = _trusted_deserialization.set(False)
+  try:
+    yield
+  finally:
+    _trusted_deserialization.reset(trusted_token)
+    _opaque_pickle_enabled.reset(pickle_token)
+
+
 class _OpaqueObject(JSONConvertible):
   """An JSON converter for opaque Python objects."""
 
@@ -490,7 +522,7 @@ class _OpaqueObject(JSONConvertible):
       context: Optional['JSONConversionContext'] = None,
       **kwargs
   ) -> Any:
-    if not _opaque_pickle_enabled.get():
+    if not _opaque_pickle_enabled.get() or not _trusted_deserialization.get():
       raise TypeError(
           'Deserializing _OpaqueObject is disabled because it '
           'uses pickle.loads, which can execute arbitrary code. '
@@ -800,11 +832,14 @@ def from_json(
   # re-enter once inside the hardened opaque-pickle scope (via the private
   # `_hardened_scope` marker, mirroring the existing `_typename_resolved`
   # convention) so the scope spans the whole recursive deserialization.
+  trusted = trusted and _trusted_deserialization.get()
   hardened = kwargs.pop('_hardened_scope', False)
   if not trusted:
     auto_import = False
-    if not hardened:
-      with enable_opaque_pickle(False):
+    if not hardened and (
+        _trusted_deserialization.get() or _opaque_pickle_enabled.get()
+    ):
+      with untrusted_deserialization_scope():
         return from_json(
             json_value,
             context=context,
@@ -821,6 +856,7 @@ def from_json(
           context_node,
           auto_import=auto_import,
           convert_unknown=convert_unknown,
+          trusted=trusted,
           **kwargs
       )
       json_value = json_value[JSONConvertible.ROOT_VALUE_KEY]
@@ -837,7 +873,13 @@ def from_json(
     )
 
   def child_from(v):
-    return from_json(v, context=context, _typename_resolved=True, **kwargs)
+    return from_json(
+        v,
+        context=context,
+        _typename_resolved=True,
+        trusted=trusted,
+        **kwargs,
+    )
 
   if isinstance(json_value, list):
     if json_value and json_value[0] == JSONConvertible.TUPLE_MARKER:
@@ -925,6 +967,7 @@ def resolve_typenames(
   Returns:
     The resolved JSON tree.
   """
+  trusted = trusted and _trusted_deserialization.get()
   if not trusted:
     # Untrusted input: never import arbitrary modules/symbols; registry only.
     auto_import = False
@@ -1191,7 +1234,7 @@ def _type_from_json(
   """Loads a type from a JSON dict."""
   def _fn(json_value: Dict[str, str], **kwargs) -> Type[Any]:
     del kwargs
-    if not trusted:
+    if not (trusted and _trusted_deserialization.get()):
       raise TypeError(
           "Symbol resolution of _type='type' "
           f'(name={json_value.get("name")!r}) is disabled under '
@@ -1225,7 +1268,7 @@ def _function_from_json(
   """Loads a function from a JSON dict."""
   def _fn(json_value: Dict[str, str], **kwargs) -> types.FunctionType:
     del kwargs
-    if not trusted:
+    if not (trusted and _trusted_deserialization.get()):
       # Blocks both the `_load_symbol` branch and the `marshal.loads`/'code'
       # bytecode branch below (the raise precedes both).
       raise TypeError(
@@ -1266,7 +1309,7 @@ def _method_from_json(
   """Loads a class method from a JSON dict."""
   def _fn(json_value: Dict[str, str], **kwargs) -> types.MethodType:
     del kwargs
-    if not trusted:
+    if not (trusted and _trusted_deserialization.get()):
       raise TypeError(
           "Symbol resolution of _type='method' "
           f'(name={json_value.get("name")!r}) is disabled under '

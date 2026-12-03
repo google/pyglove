@@ -189,5 +189,41 @@ class HtmlTreeViewExtensionTest(unittest.TestCase):
       )
 
 
+_CONTEXT_BYPASS_SENTINEL_CALLED = []
+
+
+def _context_bypass_sentinel(value):
+  _CONTEXT_BYPASS_SENTINEL_CALLED.append(value)
+  return value
+
+
+class TrustedFromJsonStrContextTest(unittest.TestCase):
+  """Tests that pg.from_json_str(..., trusted=False) blocks __context__ bypass."""
+
+  def setUp(self):
+    super().setUp()
+    _CONTEXT_BYPASS_SENTINEL_CALLED.clear()
+
+  def test_trusted_false_blocks_valuespec_transform_in_context_shared_objects(
+      self,
+  ):
+    sentinel_name = (
+        f'{_context_bypass_sentinel.__module__}.'
+        f'{_context_bypass_sentinel.__qualname__}'
+    )
+    for kind in ('function', 'method', 'type'):
+      payload = (
+          '{"__context__": {"shared_objects": [{'
+          '"_type": "pyglove.typing.Any", '
+          '"default": "pwned", '
+          f'"transform": {{"_type": "{kind}", "name": "{sentinel_name}"}}'
+          '}]}, "__root__": {"__ref__": 0}}'
+      )
+      with self.subTest(kind=kind):
+        with self.assertRaisesRegex(TypeError, 'trusted=False'):
+          base.from_json_str(payload, trusted=False)
+        self.assertEqual(_CONTEXT_BYPASS_SENTINEL_CALLED, [])
+
+
 if __name__ == '__main__':
   unittest.main()

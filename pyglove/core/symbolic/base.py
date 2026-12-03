@@ -2108,11 +2108,15 @@ def from_json(
   # opaque-pickle scope (via the private `_hardened_scope` marker, mirroring the
   # existing `_typename_resolved` convention) so the scope spans the whole
   # recursive deserialization.
+  trusted = trusted and utils.json_conversion.is_trusted_deserialization()
   hardened = kwargs.pop('_hardened_scope', False)
   if not trusted:
     auto_import = False
-    if not hardened:
-      with utils.json_conversion.enable_opaque_pickle(False):
+    if not hardened and (
+        utils.json_conversion.is_trusted_deserialization()
+        or utils.json_conversion.is_opaque_pickle_enabled()
+    ):
+      with utils.json_conversion.untrusted_deserialization_scope():
         return from_json(
             json_value,
             context=context,
@@ -2134,6 +2138,7 @@ def from_json(
           context_node,
           auto_import=auto_import,
           convert_unknown=convert_unknown,
+          trusted=trusted,
           **kwargs
       )
       json_value = json_value[utils.JSONConvertible.ROOT_VALUE_KEY]
@@ -2153,6 +2158,7 @@ def from_json(
         _typename_resolved=True,
         allow_partial=allow_partial,
         context=context,
+        trusted=trusted,
         **kwargs,
     )
 
@@ -2207,6 +2213,7 @@ def from_json(
         _typename_resolved=True,
         root_path=root_path,
         allow_partial=allow_partial,
+        trusted=trusted,
         **kwargs,
     )
   return json_value
