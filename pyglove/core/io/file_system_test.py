@@ -219,6 +219,27 @@ class MemoryFileSystemTest(unittest.TestCase):
     fs.rm(file1)
     self.assertFalse(fs.exists(file1))
 
+  def test_lookups_below_file(self):
+    for mode, content in [('w', 'contents'), ('wb', b'contents')]:
+      with self.subTest(mode=mode):
+        fs = file_system.MemoryFileSystem()
+        fs.mkdirs('/mem/parent')
+        path = '/mem/parent/data'
+        with fs.open(path, mode) as f:
+          f.write(content)
+
+        for suffix in ['/child', '/child/grandchild']:
+          with self.subTest(suffix=suffix):
+            self.assertFalse(fs.exists(path + suffix))
+            self.assertFalse(fs.isdir(path + suffix))
+
+        self.assertTrue(fs.isdir('/mem/parent'))
+        self.assertTrue(fs.exists(path))
+        self.assertFalse(fs.isdir(path))
+        self.assertEqual(fs.listdir('/mem/parent'), ['data'])
+        with fs.open(path, mode.replace('w', 'r')) as f:
+          self.assertEqual(f.read(), content)
+
   def test_file_system(self):
     fs = file_system.MemoryFileSystem()
 
