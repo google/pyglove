@@ -696,10 +696,9 @@ class FsspecFileSystem(FileSystem):
     assert fsspec is not None, '`fsspec` is not installed.'
     fs, old_path = fsspec.core.url_to_fs(oldpath)
     fs2, new_path = fsspec.core.url_to_fs(newpath)
-    if fs.__class__ != fs2.__class__:
+    if fs != fs2:
       raise ValueError(
-          f'Rename across different filesystems is not supported: '
-          f'{type(fs)} vs {type(fs2)}'
+          'Rename across different filesystems is not supported.'
       )
     fs.rename(old_path, new_path)
 
@@ -727,7 +726,7 @@ class FsspecFileSystem(FileSystem):
           new_path_in_fs, os.path.basename(old_path_in_fs)
       )
 
-    if fs1.__class__ == fs2.__class__:
+    if fs1 == fs2:
       fs1.copy(old_path_in_fs, new_path_in_fs)
     else:
       with fs1.open(old_path_in_fs, 'rb') as f1:

@@ -636,6 +636,42 @@ class FsspecFileSystemTest(unittest.TestCase):
     file_system.copy(f'file://{local_path}', 'memory:///a/g')
     self.assertEqual(file_system.readfile('memory:///a/g', mode='rb'), b'abc')
 
+  def test_copy_between_directory_filesystems(self):
+    self.fs.pipe('/source/input', b'new')
+    self.fs.pipe('/source/output', b'keep')
+    self.fs.pipe('/destination/output', b'old')
+    file_system.copy(
+        'dir://input::memory:///source',
+        'dir://output::memory:///destination',
+    )
+    self.assertEqual(self.fs.cat('/destination/output'), b'new')
+    self.assertEqual(self.fs.cat('/source/input'), b'new')
+    self.assertEqual(self.fs.cat('/source/output'), b'keep')
+
+    file_system.copy(
+        'dir://input::memory:///source', 'dir://copy::memory:///source'
+    )
+    self.assertEqual(self.fs.cat('/source/copy'), b'new')
+
+  def test_rename_between_directory_filesystems(self):
+    self.fs.pipe('/source/input', b'new')
+    self.fs.pipe('/source/output', b'keep')
+    self.fs.pipe('/destination/output', b'old')
+    with self.assertRaisesRegex(ValueError, 'Rename across different'):
+      file_system.rename(
+          'dir://input::memory:///source',
+          'dir://output::memory:///destination',
+      )
+    self.assertEqual(self.fs.cat('/source/input'), b'new')
+    self.assertEqual(self.fs.cat('/source/output'), b'keep')
+    self.assertEqual(self.fs.cat('/destination/output'), b'old')
+
+    file_system.rename(
+        'dir://input::memory:///source', 'dir://renamed::memory:///source'
+    )
+    self.assertFalse(self.fs.exists('/source/input'))
+    self.assertEqual(self.fs.cat('/source/renamed'), b'new')
+
   def test_getctime_getmtime(self):
     self.fs.touch('memory:///a/b/c_time')
     now = datetime.datetime.now()
