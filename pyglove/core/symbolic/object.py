@@ -612,10 +612,15 @@ class Object(base.Symbolic, metaclass=ObjectMeta):
     Returns:
       A symbolic Object instance.
     """
-    return cls(allow_partial=allow_partial, root_path=root_path, **{
-        k: base.from_json(v, allow_partial=allow_partial, **kwargs)
-        for k, v in json_value.items()
-    })
+    with utils.json_conversion.deserialization_scope():
+      return cls(
+          allow_partial=allow_partial,
+          root_path=root_path,
+          **{
+              k: base.from_json(v, allow_partial=allow_partial, **kwargs)
+              for k, v in json_value.items()
+          },
+      )
 
   @utils.explicit_method_override
   def __init__(

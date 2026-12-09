@@ -14,6 +14,7 @@
 import copy
 import inspect
 import sys
+import time
 from typing import Optional, Union, List
 import unittest
 
@@ -840,6 +841,43 @@ class SchemaTest(unittest.TestCase):
     self.assertEqual(
         schema.allow_nonconst_keys, schema_copy.allow_nonconst_keys
     )
+
+  def test_from_json_skips_regex_validation_on_base_schema_list(self):
+    evil_str = 'a' * 30 + '!'
+    payload = {
+        '_type': 'pyglove.typing.Schema',
+        'fields': [{
+            '_type': 'pyglove.typing.Field',
+            'key_spec': {'_type': 'pyglove.typing.ConstStrKey', 'text': 'x'},
+            'value_spec': {
+                '_type': 'pyglove.typing.Enum',
+                'default': evil_str,
+                'values': [evil_str],
+            },
+        }],
+        'base_schema_list': [{
+            '_type': 'pyglove.typing.Schema',
+            'fields': [{
+                '_type': 'pyglove.typing.Field',
+                'key_spec': {
+                    '_type': 'pyglove.typing.ConstStrKey',
+                    'text': 'x',
+                },
+                'value_spec': {
+                    '_type': 'pyglove.typing.Str',
+                    'regex': '^(a+)+$',
+                },
+            }],
+        }],
+    }
+    start = time.monotonic()
+    restored = utils.from_json(copy.deepcopy(payload))
+    self.assertLess(time.monotonic() - start, 0.5)
+    self.assertIsInstance(restored, Schema)
+    self.assertIsNone(utils.json_conversion.active_deserialization_scope())
+
+    with self.assertRaisesRegex(TypeError, 'disallowed under trusted=False'):
+      utils.from_json(copy.deepcopy(payload), trusted=False)
 
 
 class CreateSchemaTest(unittest.TestCase):

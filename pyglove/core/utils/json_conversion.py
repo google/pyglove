@@ -230,9 +230,15 @@ class JSONConvertible(metaclass=abc.ABCMeta):
       An instance of cls.
     """
     assert isinstance(json_value, dict)
-    init_args = {k: from_json(v, **kwargs) for k, v in json_value.items()
-                 if k != JSONConvertible.TYPE_NAME_KEY}
-    return cls(**init_args)  # pyrefly: ignore[bad-unpacking]
+    with deserialization_scope():
+      init_args: Dict[str, Any] = {}
+      for k, v in json_value.items():
+        if k == JSONConvertible.TYPE_NAME_KEY:
+          continue
+        if not isinstance(k, str):
+          raise TypeError(f'keywords must be strings, got {k!r}.')
+        init_args[k] = from_json(v, **kwargs)
+      return cls(**init_args)
 
   @abc.abstractmethod
   def to_json(
@@ -483,6 +489,62 @@ def untrusted_deserialization_scope() -> Iterator[None]:
 _allowed_deserialization_types: (
     'contextvars.ContextVar[Tuple[Tuple[Type[Any], ...], ...]]'
 ) = contextvars.ContextVar('_allowed_deserialization_types', default=())
+
+
+class _DeserializationScope:
+  """Opaque identity token representing one top-level from_json() call."""
+
+  def __init__(self) -> None:
+    self.closed = False
+
+  def __copy__(self) -> '_DeserializationScope':
+    return self
+
+  def __deepcopy__(self, memo: Any) -> '_DeserializationScope':
+    del memo
+    return self
+
+
+# Tracks the outermost `from_json()` call so regex specs constructed from JSON
+# can skip matching against deserialized values during that same load without
+# affecting class-defined regex specs or post-load `.apply()` / `.match()`.
+_active_deserialization_scope: (
+    'contextvars.ContextVar[Optional[_DeserializationScope]]'
+) = contextvars.ContextVar('_active_deserialization_scope', default=None)
+
+
+def active_deserialization_scope() -> Optional[_DeserializationScope]:
+  """Returns the active top-level from_json() scope token, or None."""
+  scope = _active_deserialization_scope.get()
+  if scope is None or scope.closed:
+    return None
+  return scope
+
+
+@contextlib.contextmanager
+def deserialization_scope() -> Iterator[_DeserializationScope]:
+  """Re-entrant context manager for a top-level from_json() call."""
+  scope = _active_deserialization_scope.get()
+  if scope is not None and not scope.closed:
+    yield scope
+    return
+  scope = _DeserializationScope()
+  token = _active_deserialization_scope.set(scope)
+  try:
+    yield scope
+  finally:
+    scope.closed = True
+    _active_deserialization_scope.reset(token)
+
+
+_binding_type_args_from_json: 'contextvars.ContextVar[bool]' = (
+    contextvars.ContextVar('_binding_type_args_from_json', default=False)
+)
+
+
+def is_binding_type_args_from_json() -> bool:
+  """Returns True while _type_from_json is binding generic type arguments."""
+  return _binding_type_args_from_json.get()
 
 
 @contextlib.contextmanager
@@ -879,33 +941,34 @@ class JSONConversionContext(JSONConvertible):
       cls, json_value: JSONValueType, **kwargs
   ) -> 'JSONConversionContext':
     """Deserializes a JSONConvertible value from JSON value."""
-    context = cls()
-    if not (
-        kwargs.get('trusted', True)
-        and kwargs.get('allowed_types') is None
-        and is_trusted_deserialization()
-    ):
-      context._expansion_budget = _MAX_UNTRUSTED_SHARED_EXPANSION
-    if isinstance(json_value, dict):
-      # Shared objects are serialized in a bottom-up order, thus dependent
-      # shared objects must be deserialized first.
-      if shared_objects_json := json_value.get('shared_objects'):
-        for v in shared_objects_json:
-          size = (
-              context._expanded_size(v)
-              if context._expansion_budget is not None
-              else 0
-          )
-          context.add_shared(
-              cls.ObjectEntry(
-                  value=from_json(v, context=context, **kwargs),
-                  serialized=v,
-                  ref_index=context.next_shared_index(),
-                  ref_count=0,
-              )
-          )
-          context._shared_sizes.append(size)
-    return context
+    with deserialization_scope():
+      context = cls()
+      if not (
+          kwargs.get('trusted', True)
+          and kwargs.get('allowed_types') is None
+          and is_trusted_deserialization()
+      ):
+        context._expansion_budget = _MAX_UNTRUSTED_SHARED_EXPANSION
+      if isinstance(json_value, dict):
+        # Shared objects are serialized in a bottom-up order, thus dependent
+        # shared objects must be deserialized first.
+        if shared_objects_json := json_value.get('shared_objects'):
+          for v in shared_objects_json:
+            size = (
+                context._expanded_size(v)
+                if context._expansion_budget is not None
+                else 0
+            )
+            context.add_shared(
+                cls.ObjectEntry(
+                    value=from_json(v, context=context, **kwargs),
+                    serialized=v,
+                    ref_index=context.next_shared_index(),
+                    ref_count=0,
+                )
+            )
+            context._shared_sizes.append(size)
+      return context
 
 
 def to_json(
@@ -1031,9 +1094,16 @@ def from_json(
     trusted: If True (default, backward-compatible), the input JSON is treated
       as coming from a trusted source and arbitrary symbol resolution
       (`function`/`method`/`type` gadgets, `auto_import` via `_load_symbol`, and
-      opaque-object pickle) is allowed. If False, the input is treated as
-      untrusted so symbol resolution is restricted to the registry allowlist
-      only and opaque-object pickle is disabled. See b/522141119.
+      opaque-object pickle) is allowed. As defense-in-depth, regex matching on
+      JSON-deserialized `Str` and `StrKey` specs is skipped during the load call
+      itself, but subsequent operations on loaded objects (such as `clone()`,
+      `copy.deepcopy()`, `rebind()`, `apply()`, `freeze()`, or passing a
+      previously loaded schema as `value_spec`) still evaluate regexes, and
+      marshalled functions/callables can still execute during load. If False,
+      the input is treated as untrusted so symbol resolution is restricted to
+      the registry allowlist only (blocking `ValueSpec`, `KeySpec`, `Field`, and
+      `Schema`) and opaque-object pickle is disabled; `trusted=False` remains
+      the security boundary for untrusted JSON. See b/522141119.
     allowed_types: An optional tuple of types. If not None, the input is treated
       as untrusted (as with `trusted=False`) and every deserialized
       `pg.JSONConvertible` class must be a subclass of one of these types.
@@ -1044,38 +1114,46 @@ def from_json(
   Returns:
     Deserialized value.
   """
-  if (
-      trusted
-      and allowed_types is None
-      and _trusted_deserialization.get()
-  ):
-    return _from_json(
-        json_value,
-        context=context,
-        auto_import=auto_import,
-        convert_unknown=convert_unknown,
-        trusted=True,
-        allowed_types=None,
-        **kwargs,
-    )
-  # Security umbrella (b/522141119): under `trusted=False`, restrict symbol
-  # resolution to the registry allowlist only (force `auto_import=False`, which
-  # blocks the `_load_symbol` fallback) and disable opaque-object pickle. The
-  # `deserialization_guard` scope is inherited by nested calls (together with
-  # any `allowed_types`), so it spans the whole recursive deserialization.
-  with deserialization_guard(trusted, allowed_types) as (
-      trusted,
-      allowed_types,
-  ):
-    return _from_json(
-        json_value,
-        context=context,
-        auto_import=auto_import,
-        convert_unknown=convert_unknown,
-        trusted=trusted,
-        allowed_types=allowed_types,
-        **kwargs,
-    )
+  scope = None
+  scope_token = None
+  current_scope = _active_deserialization_scope.get()
+  if current_scope is None or current_scope.closed:
+    scope = _DeserializationScope()
+    scope_token = _active_deserialization_scope.set(scope)
+  try:
+    if trusted and allowed_types is None and _trusted_deserialization.get():
+      return _from_json(
+          json_value,
+          context=context,
+          auto_import=auto_import,
+          convert_unknown=convert_unknown,
+          trusted=True,
+          allowed_types=None,
+          **kwargs,
+      )
+    # Security umbrella (b/522141119): under `trusted=False`, restrict symbol
+    # resolution to the registry allowlist only (force `auto_import=False`,
+    # which blocks the `_load_symbol` fallback) and disable opaque-object
+    # pickle. The `deserialization_guard` scope is inherited by nested calls
+    # (together with any `allowed_types`), so it spans the whole recursive
+    # deserialization.
+    with deserialization_guard(trusted, allowed_types) as (
+        trusted,
+        allowed_types,
+    ):
+      return _from_json(
+          json_value,
+          context=context,
+          auto_import=auto_import,
+          convert_unknown=convert_unknown,
+          trusted=trusted,
+          allowed_types=allowed_types,
+          **kwargs,
+      )
+  finally:
+    if scope is not None and scope_token is not None:
+      scope.closed = True
+      _active_deserialization_scope.reset(scope_token)
 
 
 def _from_json(
@@ -1541,9 +1619,12 @@ def _type_from_json(
     try:
       t = _load_symbol(json_value['name'])
       if 'args' in json_value:
-        return _bind_type_args(
-            t, from_json(json_value['args'], _typename_resolved=True)
-        )
+        args = from_json(json_value['args'], _typename_resolved=True)
+        token = _binding_type_args_from_json.set(True)
+        try:
+          return _bind_type_args(t, args)
+        finally:
+          _binding_type_args_from_json.reset(token)
       return t
     except (ModuleNotFoundError, AttributeError) as e:
       if not convert_unknown:

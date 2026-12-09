@@ -12,9 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import contextlib
+import contextvars
+import copy
 import datetime
 import inspect
+import pickle
+import re
 import sys
+import time
 import typing
 import unittest
 
@@ -348,6 +353,515 @@ class StrTest(ValueSpecTest):
     self.assert_json_conversion(vs.Str('a', '.*').noneable())
     self.assert_json_conversion(vs.Str().noneable().freeze('abc'))
     self.assert_json_conversion_key(vs.Str(), 'pyglove.typing.Str')
+
+  def test_from_json_skips_regex_validation_on_default(self):
+    evil_default = 'a' * 30 + '!'
+    payload = {
+        '_type': 'pyglove.typing.Str',
+        'regex': '^(a+)+$',
+        'default': evil_default,
+    }
+    start = time.monotonic()
+    spec = utils.from_json(payload)
+    elapsed = time.monotonic() - start
+    self.assertLess(elapsed, 0.5)
+    self.assertIsInstance(spec, vs.Str)
+    self.assertEqual(spec.regex.pattern, '^(a+)+$')
+    self.assertEqual(spec.default, evil_default)
+    self.assertIsNone(utils.json_conversion.active_deserialization_scope())
+    # Deserialized Str can be deep-copied and pickled, and enforces regex
+    # after deserialization completes.
+    copied = copy.deepcopy(spec)
+    self.assertEqual(copied, spec)
+    self.assertEqual(copied.apply('aaa'), 'aaa')
+    with self.assertRaisesRegex(
+        ValueError, 'does not match regular expression'
+    ):
+      copied.apply('b')
+    self.assertIsInstance(pickle.dumps(spec), bytes)
+
+    # Deserialized Str still enforces regex on apply() and round-trips.
+    roundtrip = utils.from_json(vs.Str(regex='^foo$', default='foo').to_json())
+    self.assertEqual(roundtrip, vs.Str(regex='^foo$', default='foo'))
+    self.assertEqual(roundtrip.apply('foo'), 'foo')
+    with self.assertRaisesRegex(
+        ValueError, 'does not match regular expression'
+    ):
+      roundtrip.apply('bar')
+
+    # In-process construction still validates default against regex.
+    with self.assertRaisesRegex(
+        ValueError, 'does not match regular expression'
+    ):
+      vs.Str(regex='^foo$', default='bar')
+
+  def test_from_json_edge_cases(self):
+    # trusted=False still rejects pyglove.typing.Str.
+    with self.assertRaisesRegex(TypeError, 'disallowed under trusted=False'):
+      utils.from_json(
+          {
+              '_type': 'pyglove.typing.Str',
+              'regex': '^(a+)+$',
+              'default': 'a' * 30 + '!',
+          },
+          trusted=False,
+      )
+
+    # default=MISSING_VALUE (omitted and explicit).
+    spec = utils.from_json({'_type': 'pyglove.typing.Str', 'regex': '^foo$'})
+    self.assertEqual(spec.default, typed_missing.MISSING_VALUE)
+    spec_explicit_missing = utils.from_json({
+        '_type': 'pyglove.typing.Str',
+        'regex': '^foo$',
+        'default': utils.to_json(utils.MISSING_VALUE),
+    })
+    self.assertEqual(spec_explicit_missing.default, typed_missing.MISSING_VALUE)
+
+    # is_noneable=True with default=None vs is_noneable=False.
+    noneable_spec = utils.from_json({
+        '_type': 'pyglove.typing.Str',
+        'regex': '^foo$',
+        'default': None,
+        'is_noneable': True,
+    })
+    self.assertTrue(noneable_spec.is_noneable)
+    self.assertIsNone(noneable_spec.default)
+    with self.assertRaisesRegex(ValueError, 'Value cannot be None'):
+      utils.from_json({
+          '_type': 'pyglove.typing.Str',
+          'regex': '^foo$',
+          'default': None,
+          'is_noneable': False,
+      })
+
+    # frozen=True preserves frozen semantics without running regex on default.
+    evil_default = 'a' * 30 + '!'
+    start = time.monotonic()
+    frozen_spec = utils.from_json({
+        '_type': 'pyglove.typing.Str',
+        'regex': '^(a+)+$',
+        'default': evil_default,
+        'frozen': True,
+    })
+    self.assertLess(time.monotonic() - start, 0.5)
+    self.assertTrue(frozen_spec.frozen)
+    self.assertEqual(frozen_spec.default, evil_default)
+    with self.assertRaisesRegex(ValueError, 'Frozen field is not assignable.'):
+      frozen_spec.apply('other')
+
+    # Invalid non-str default still raises TypeError.
+    with self.assertRaisesRegex(TypeError, 'Expect .*str.*'):
+      utils.from_json({
+          '_type': 'pyglove.typing.Str',
+          'regex': '^foo$',
+          'default': 123,
+      })
+
+    # Invalid regex syntax still raises re.error.
+    with self.assertRaises(re.error):
+      utils.from_json({
+          '_type': 'pyglove.typing.Str',
+          'regex': '[unclosed',
+      })
+
+    # Invalid non-str regex (both truthy and falsy) raises TypeError.
+    for bad_regex in (123, False, 0, [], {}):
+      with self.subTest(bad_regex=bad_regex):
+        with self.assertRaises(TypeError):
+          utils.from_json({
+              '_type': 'pyglove.typing.Str',
+              'regex': bad_regex,
+          })
+
+    # Empty regex string maps to None.
+    self.assertIsNone(
+        utils.from_json({'_type': 'pyglove.typing.Str', 'regex': ''}).regex
+    )
+
+    # Unexpected kwargs still raise TypeError.
+    with self.assertRaises(TypeError):
+      utils.from_json({
+          '_type': 'pyglove.typing.Str',
+          'unexpected_arg': 1,
+      })
+
+    # Guard resets cleanly after errors so in-process validation stays active.
+    self.assertIsNone(utils.json_conversion.active_deserialization_scope())
+    with self.assertRaisesRegex(
+        ValueError, 'does not match regular expression'
+    ):
+      vs.Str(regex='^foo$', default='bar')
+
+  def test_from_json_nested_container_regex_defaults(self):
+    evil_str = 'a' * 30 + '!'
+    evil_str_spec = {'_type': 'pyglove.typing.Str', 'regex': '^(a+)+$'}
+    evil_strkey_schema = {
+        '_type': 'pyglove.typing.Schema',
+        'fields': [{
+            '_type': 'pyglove.typing.Field',
+            'key_spec': {'_type': 'pyglove.typing.StrKey', 'regex': '^(a+)+$'},
+            'value_spec': {'_type': 'pyglove.typing.Int'},
+        }],
+        'allow_nonconst_keys': True,
+    }
+    payloads = {
+        'list_of_str': {
+            '_type': 'pyglove.typing.List',
+            'element_value': evil_str_spec,
+            'default': [evil_str],
+        },
+        'tuple_of_str': {
+            '_type': 'pyglove.typing.Tuple',
+            'element_values': evil_str_spec,
+            'default': ['__tuple__', evil_str],
+        },
+        'union_with_str': {
+            '_type': 'pyglove.typing.Union',
+            'candidates': [{'_type': 'pyglove.typing.Int'}, evil_str_spec],
+            'default': evil_str,
+        },
+        'dict_with_str_explicit_default': {
+            '_type': 'pyglove.typing.Dict',
+            'schema': {
+                '_type': 'pyglove.typing.Schema',
+                'fields': [{
+                    '_type': 'pyglove.typing.Field',
+                    'key_spec': {
+                        '_type': 'pyglove.typing.ConstStrKey',
+                        'text': 'x',
+                    },
+                    'value_spec': evil_str_spec,
+                }],
+            },
+            'default': {'x': evil_str},
+        },
+        'dict_with_str_generated_default': {
+            '_type': 'pyglove.typing.Dict',
+            'schema': {
+                '_type': 'pyglove.typing.Schema',
+                'fields': [{
+                    '_type': 'pyglove.typing.Field',
+                    'key_spec': {
+                        '_type': 'pyglove.typing.ConstStrKey',
+                        'text': 'x',
+                    },
+                    'value_spec': {
+                        '_type': 'pyglove.typing.Str',
+                        'regex': '^(a+)+$',
+                        'default': evil_str,
+                    },
+                }],
+            },
+        },
+        'dict_with_strkey': {
+            '_type': 'pyglove.typing.Dict',
+            'schema': evil_strkey_schema,
+            'default': {evil_str: 1},
+        },
+        'list_of_dict_with_strkey': {
+            '_type': 'pyglove.typing.List',
+            'element_value': {
+                '_type': 'pyglove.typing.Dict',
+                'schema': evil_strkey_schema,
+            },
+            'default': [{evil_str: 1}],
+        },
+        'list_of_type_args_str': {
+            '_type': 'pyglove.typing.List',
+            'element_value': {
+                '_type': 'type',
+                'name': 'pyglove.core.typing.value_specs.Str',
+                'args': ['__tuple__', '^(a+)+$'],
+            },
+            'default': [evil_str],
+        },
+    }
+    for name, payload in payloads.items():
+      with self.subTest(name=name):
+        start = time.monotonic()
+        spec = utils.from_json(copy.deepcopy(payload))
+        self.assertLess(time.monotonic() - start, 0.5)
+        self.assertIsInstance(spec, class_schema.ValueSpec)
+        self.assertIsNone(utils.json_conversion.active_deserialization_scope())
+
+    # Deserialized Dict with StrKey still enforces StrKey regex on apply(),
+    # round-trips cleanly, and rejects non-dict defaults.
+    dict_spec = vs.Dict([(ks.StrKey('^foo.*$'), vs.Int())], default={'foo1': 1})
+    restored_dict_spec = utils.from_json(dict_spec.to_json())
+    self.assertEqual(restored_dict_spec, dict_spec)
+    self.assertEqual(restored_dict_spec.apply({'foo2': 2}), {'foo2': 2})
+    with self.assertRaises(KeyError):
+      restored_dict_spec.apply({'bar': 2})
+    with self.assertRaisesRegex(TypeError, 'Expect .*dict.*'):
+      utils.from_json({
+          '_type': 'pyglove.typing.Dict',
+          'schema': copy.deepcopy(evil_strkey_schema),
+          'default': 123,
+      })
+
+    # Single-StrKey Dict still fills ConstStrKey defaults, resolves
+    # MISSING_VALUE, converts types, validates values, and rejects non-str keys.
+    single_strkey_schema = {
+        '_type': 'pyglove.typing.Schema',
+        'fields': [
+            {
+                '_type': 'pyglove.typing.Field',
+                'key_spec': {
+                    '_type': 'pyglove.typing.ConstStrKey',
+                    'text': 'x',
+                },
+                'value_spec': {'_type': 'pyglove.typing.Int', 'default': 42},
+            },
+            {
+                '_type': 'pyglove.typing.Field',
+                'key_spec': {
+                    '_type': 'pyglove.typing.ConstStrKey',
+                    'text': 'f',
+                },
+                'value_spec': {'_type': 'pyglove.typing.Float'},
+            },
+            {
+                '_type': 'pyglove.typing.Field',
+                'key_spec': {
+                    '_type': 'pyglove.typing.StrKey',
+                    'regex': '^foo.*$',
+                },
+                'value_spec': {'_type': 'pyglove.typing.Int'},
+            },
+        ],
+        'allow_nonconst_keys': True,
+    }
+    restored_single = utils.from_json({
+        '_type': 'pyglove.typing.Dict',
+        'schema': copy.deepcopy(single_strkey_schema),
+        'default': {'f': 1, 'foo1': 2},
+    })
+    self.assertEqual(restored_single.default, {'x': 42, 'f': 1.0, 'foo1': 2})
+    self.assertIsInstance(restored_single.default['f'], float)
+    restored_missing = utils.from_json({
+        '_type': 'pyglove.typing.Dict',
+        'schema': copy.deepcopy(single_strkey_schema),
+        'default': {
+            'x': utils.to_json(utils.MISSING_VALUE),
+            'f': 1.5,
+            'foo1': 2,
+        },
+    })
+    self.assertEqual(restored_missing.default['x'], 42)
+    with self.assertRaises(TypeError):
+      utils.from_json({
+          '_type': 'pyglove.typing.Dict',
+          'schema': copy.deepcopy(single_strkey_schema),
+          'default': {'x': 'wrong', 'f': 1.0, 'foo1': 2},
+      })
+    with self.assertRaises(TypeError):
+      utils.from_json({
+          '_type': 'pyglove.typing.Dict',
+          'schema': copy.deepcopy(single_strkey_schema),
+          'default': {'f': 1.0, 'foo1': 'wrong'},
+      })
+    with self.assertRaises(KeyError):
+      utils.from_json({
+          '_type': 'pyglove.typing.Dict',
+          'schema': copy.deepcopy(single_strkey_schema),
+          'default': {1: 2},
+      })
+
+    # Multi-StrKey Dict round-trips cleanly, fills ConstStrKey defaults,
+    # validates ConstStrKey types, rejects non-str keys, and enforces both
+    # StrKeys on post-load apply().
+    multi_spec = vs.Dict(
+        [
+            ('x', vs.Int(default=42)),
+            (ks.StrKey('^foo.*$'), vs.Int()),
+            (ks.StrKey('^bar.*$'), vs.Str()),
+        ],
+        default={'foo1': 1, 'bar1': 'hi'},
+    )
+    restored_multi = utils.from_json(multi_spec.to_json())
+    self.assertEqual(restored_multi, multi_spec)
+    self.assertEqual(restored_multi.default, {'x': 42, 'foo1': 1, 'bar1': 'hi'})
+    self.assertEqual(
+        restored_multi.apply({'foo2': 2, 'bar2': 'ok'}),
+        {'x': 42, 'foo2': 2, 'bar2': 'ok'},
+    )
+    with self.assertRaises(KeyError):
+      restored_multi.apply({'baz': 1})
+    with self.assertRaises(TypeError):
+      restored_multi.apply({'foo2': 'not_int'})
+    # Missing ConstStrKey default still filled and non-str keys still rejected.
+    multi_json = multi_spec.to_json()
+    multi_json['default'] = {'foo1': 1, 'bar1': 'hi'}
+    restored_multi_partial = utils.from_json(copy.deepcopy(multi_json))
+    self.assertEqual(
+        restored_multi_partial.default, {'x': 42, 'foo1': 1, 'bar1': 'hi'}
+    )
+    multi_json_bad_const = multi_spec.to_json()
+    multi_json_bad_const['default'] = {'x': 'wrong', 'foo1': 1}
+    with self.assertRaises(TypeError):
+      utils.from_json(multi_json_bad_const)
+    multi_json_bad_key = multi_spec.to_json()
+    multi_json_bad_key['default'] = {1: 2}
+    with self.assertRaises(KeyError):
+      utils.from_json(multi_json_bad_key)
+
+    # Multi-StrKey dynamic keys still fill nested defaults, apply candidate
+    # field types, and reject values accepted by no candidate field.
+    nested_multi_spec = vs.Dict([
+        (ks.StrKey('^a.*$'), vs.Dict([('x', vs.Int(default=5))])),
+        (ks.StrKey('^b.*$'), vs.Str()),
+    ])
+    list_multi_schema = nested_multi_spec.to_json()
+    restored_list_multi = utils.from_json({
+        '_type': 'pyglove.typing.List',
+        'element_value': copy.deepcopy(list_multi_schema),
+        'default': [{'a1': {}}],
+    })
+    self.assertEqual(restored_list_multi.default, [{'a1': {'x': 5}}])
+
+    restored_list_multi_b = utils.from_json({
+        '_type': 'pyglove.typing.List',
+        'element_value': copy.deepcopy(list_multi_schema),
+        'default': [{'b1': 'hello'}],
+    })
+    self.assertEqual(restored_list_multi_b.default, [{'b1': 'hello'}])
+
+    for bad_elem in (
+        {'b1': 7},
+        {'zzz': 1},
+        {'a1': {'unknown_nested': 1}},
+    ):
+      with self.subTest(bad_elem=bad_elem):
+        with self.assertRaises((TypeError, KeyError)):
+          utils.from_json({
+              '_type': 'pyglove.typing.List',
+              'element_value': copy.deepcopy(list_multi_schema),
+              'default': [bad_elem],
+          })
+
+    # Dict's own default rejects dynamic values accepted by no candidate field.
+    two_int_strkeys = vs.Dict([
+        (ks.StrKey('^a.*$'), vs.Int()),
+        (ks.StrKey('^b.*$'), vs.Int()),
+    ]).to_json()
+    two_int_strkeys['default'] = {'a1': 'not-int'}
+    with self.assertRaises(TypeError):
+      utils.from_json(two_int_strkeys)
+
+    # Multi-StrKey backtracking payload still completes quickly during load.
+    evil_multi_strkey_payload = {
+        '_type': 'pyglove.typing.Dict',
+        'schema': {
+            '_type': 'pyglove.typing.Schema',
+            'fields': [
+                {
+                    '_type': 'pyglove.typing.Field',
+                    'key_spec': {
+                        '_type': 'pyglove.typing.StrKey',
+                        'regex': '^(a+)+$',
+                    },
+                    'value_spec': {'_type': 'pyglove.typing.Int'},
+                },
+                {
+                    '_type': 'pyglove.typing.Field',
+                    'key_spec': {
+                        '_type': 'pyglove.typing.StrKey',
+                        'regex': '^(b+)+$',
+                    },
+                    'value_spec': {
+                        '_type': 'pyglove.typing.Str',
+                        'regex': '^(c+)+$',
+                    },
+                },
+            ],
+            'allow_nonconst_keys': True,
+        },
+        'default': {evil_str: 'c' * 30 + '!'},
+    }
+    start = time.monotonic()
+    restored_evil_multi = utils.from_json(evil_multi_strkey_payload)
+    self.assertLess(time.monotonic() - start, 0.5)
+    self.assertIsInstance(restored_evil_multi, vs.Dict)
+
+  def test_deserialization_scope_closed_in_copied_context(self):
+    # Context copied during deserialization_scope() must not skip regexes
+    # after the scope closes.
+    with utils.json_conversion.deserialization_scope():
+      spec = utils.from_json({
+          '_type': 'pyglove.typing.Str',
+          'regex': '^[a-z]+$',
+          'default': 'ABC',
+      })
+      str_key = utils.from_json({
+          '_type': 'pyglove.typing.StrKey',
+          'regex': '^[a-z]+$',
+      })
+      copied_ctx = contextvars.copy_context()
+
+    self.assertIsNone(
+        copied_ctx.run(utils.json_conversion.active_deserialization_scope)
+    )
+    with self.assertRaisesRegex(
+        ValueError, 'does not match regular expression'
+    ):
+      copied_ctx.run(spec.apply, 'ABC')
+    with self.assertRaisesRegex(
+        ValueError, 'does not match regular expression'
+    ):
+      copied_ctx.run(copy.deepcopy(spec).apply, 'ABC')
+    with self.assertRaisesRegex(
+        ValueError, 'does not match regular expression'
+    ):
+      copied_ctx.run(vs.Str().extend(spec).apply, 'ABC')
+    self.assertFalse(copied_ctx.run(str_key.match, 'ABC'))
+
+    # Re-entering deserialization_scope() or utils.from_json() inside a
+    # captured context starts a fresh scope and does not reopen the closed one.
+    def _reenter_and_apply():
+      with utils.json_conversion.deserialization_scope():
+        spec.apply('ABC')
+
+    with self.assertRaisesRegex(
+        ValueError, 'does not match regular expression'
+    ):
+      copied_ctx.run(_reenter_and_apply)
+
+    # Also verify scope captured directly inside utils.from_json() (fast path).
+    captured = []
+
+    class _CaptureContext(utils.JSONConvertible):
+      auto_register = False
+
+      def to_json(self, **kwargs):
+        return self.to_json_dict({}, **kwargs)
+
+      @classmethod
+      def from_json(cls, json_value, **kwargs):
+        del json_value, kwargs
+        captured.append(contextvars.copy_context())
+        return cls()
+
+    with utils.JSONConvertible.load_types_for_deserialization(_CaptureContext):
+      loaded = utils.from_json({
+          'spec': {
+              '_type': 'pyglove.typing.Str',
+              'regex': '^[a-z]+$',
+              'default': 'ABC',
+          },
+          'capture': {'_type': _CaptureContext.__name__},
+      })
+    self.assertEqual(len(captured), 1)
+    with self.assertRaisesRegex(
+        ValueError, 'does not match regular expression'
+    ):
+      captured[0].run(loaded['spec'].apply, 'ABC')
+    # In-process container construction still validates regexes.
+    with self.assertRaisesRegex(
+        ValueError, 'does not match regular expression'
+    ):
+      vs.List(vs.Str(regex='^foo$'), default=['bar'])
+    with self.assertRaises(KeyError):
+      vs.Dict([(ks.StrKey('^foo$'), vs.Int())], default={'bar': 1})
 
 
 class IntTest(ValueSpecTest):

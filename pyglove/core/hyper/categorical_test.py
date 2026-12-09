@@ -13,14 +13,15 @@
 # limitations under the License.
 """Tests for pyglove.hyper.Choices."""
 
+import time
 import unittest
 from pyglove.core import geno
 from pyglove.core import symbolic
 from pyglove.core import typing as pg_typing
-from pyglove.core.hyper.categorical import manyof
 from pyglove.core.hyper.categorical import ManyOf
-from pyglove.core.hyper.categorical import oneof
+from pyglove.core.hyper.categorical import manyof
 from pyglove.core.hyper.categorical import OneOf
+from pyglove.core.hyper.categorical import oneof
 from pyglove.core.hyper.numerical import floatv
 
 
@@ -398,6 +399,57 @@ class ManyOfTest(unittest.TestCase):
     t = oneof([B()])
     self.assertEqual(
         pg_typing.Union([pg_typing.Object(A), pg_typing.Object(B)]).apply(t), t)
+
+  def test_from_json_str_with_str_where_and_shared_dict_skips_regex(self):
+    evil_str = 'a' * 30 + '!'
+    # Str used as callable `where` predicate in hyper.OneOf.
+    where_payload = (
+        '{"_type": "hyper.OneOf", '
+        '"candidates": [{"_type": "hyper.Float", '
+        f'"min_value": 0.0, "max_value": 1.0, "name": "{evil_str}"}}], '
+        '"where": {"_type": "pyglove.typing.Str", '
+        '"regex": "Float\\\\(\\\\n  name = \'(a+)+$"}}'
+    )
+    start = time.monotonic()
+    obj = symbolic.from_json_str(where_payload)
+    self.assertLess(time.monotonic() - start, 0.5)
+    self.assertIsInstance(obj, OneOf)
+
+    # Shared pg.Dict bound to StrKey regex and formatted via OneOf.where.
+    shared_payload = (
+        '{"__context__": {"shared_objects": ['
+        '{"_type": "pyglove.core.symbolic.dict.Dict", '
+        f'"{evil_str}": 1}}, '
+        '{"_type": "pyglove.typing.Dict", '
+        '"schema": {"_type": "pyglove.typing.Schema", '
+        '"fields": [{"_type": "pyglove.typing.Field", '
+        '"key_spec": {"_type": "pyglove.typing.StrKey", "regex": "^(a+)+$"}, '
+        '"value_spec": {"_type": "pyglove.typing.Int"}}], '
+        '"allow_nonconst_keys": true}, '
+        '"default": {"__ref__": 0}}]}, '
+        '"__root__": {"_type": "hyper.OneOf", '
+        '"candidates": [{"_type": "hyper.Float", '
+        '"min_value": 0.0, "max_value": 1.0, "hints": {"__ref__": 0}}], '
+        '"where": {"_type": "pyglove.typing.Str"}}}'
+    )
+    start = time.monotonic()
+    obj2 = symbolic.from_json_str(shared_payload)
+    self.assertLess(time.monotonic() - start, 0.5)
+    self.assertIsInstance(obj2, OneOf)
+
+    # Generic Str['...'] constructed via _type='type' + args as OneOf.where.
+    type_args_where_payload = (
+        '{"_type": "hyper.OneOf", '
+        '"candidates": [{"_type": "hyper.Float", '
+        f'"min_value": 0.0, "max_value": 1.0, "name": "{evil_str}"}}], '
+        '"where": {"_type": "type", '
+        '"name": "pyglove.core.typing.value_specs.Str", '
+        '"args": ["__tuple__", "Float\\\\(\\\\n  name = \'(a+)+$"]}}'
+    )
+    start = time.monotonic()
+    obj3 = symbolic.from_json_str(type_args_where_payload)
+    self.assertLess(time.monotonic() - start, 0.5)
+    self.assertIsInstance(obj3, OneOf)
 
 
 if __name__ == '__main__':

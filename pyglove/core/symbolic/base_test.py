@@ -11,10 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import contextvars
 import copy
 import inspect
 import os
 import tempfile
+import time
 from typing import Any
 import unittest
 
@@ -391,6 +393,153 @@ class UntrustedFromJsonTest(unittest.TestCase):
 
   def test_trusted_allows_load(self):
     self.assertEqual(base.from_json_str(self._load_payload()), _Point(1, 2))
+
+
+class _StrictLabel(Object):
+  name: pg_typing.Str['^foo$']
+
+
+class StrRegexFromJsonStrTest(unittest.TestCase):
+  """Tests ValueSpec/KeySpec regex skipping during from_json_str."""
+
+  def test_str_backtracking_regex_default_completes_quickly(self):
+    evil_default = 'a' * 30 + '!'
+    payload = (
+        '{"_type": "pyglove.typing.Str", "regex": "^(a+)+$", '
+        f'"default": "{evil_default}"}}'
+    )
+    start = time.monotonic()
+    spec = base.from_json_str(payload)
+    self.assertLess(time.monotonic() - start, 0.5)
+    self.assertIsInstance(spec, pg_typing.Str)
+    self.assertEqual(spec.regex.pattern, '^(a+)+$')
+    self.assertEqual(spec.default, evil_default)
+    self.assertEqual(spec.apply('aaa'), 'aaa')
+    with self.assertRaisesRegex(
+        ValueError, 'does not match regular expression'
+    ):
+      spec.apply('b')
+
+  def test_untrusted_rejects_str_value_spec(self):
+    payload = (
+        '{"_type": "pyglove.typing.Str", "regex": "^(a+)+$", "default": "'
+        + 'a' * 30
+        + '!"}'
+    )
+    with self.assertRaisesRegex(TypeError, 'disallowed under trusted=False'):
+      base.from_json_str(payload, trusted=False)
+
+  def test_str_round_trip_and_object_regex_validation_intact(self):
+    spec = pg_typing.Str(regex='^foo$', default='foo')
+    restored = base.from_json_str(base.to_json_str(spec))
+    self.assertEqual(restored, spec)
+    self.assertEqual(restored.apply('foo'), 'foo')
+    with self.assertRaisesRegex(
+        ValueError, 'does not match regular expression'
+    ):
+      restored.apply('bar')
+
+    # Object deserialization still validates class-defined Str regex fields.
+    label = _StrictLabel('foo')
+    self.assertEqual(base.from_json_str(base.to_json_str(label)), label)
+    with self.assertRaisesRegex(
+        ValueError, 'does not match regular expression'
+    ):
+      base.from_json_str(
+          f'{{"_type": "{_StrictLabel.__type_name__}", "name": "bar"}}'
+      )
+
+    # Deserializing a JSON Str with the same regex pattern (sharing Python's
+    # re pattern cache) does not weaken class-defined Object regex validation.
+    with self.assertRaisesRegex(
+        ValueError, 'does not match regular expression'
+    ):
+      base.from_json_str(
+          '{"spec": {"_type": "pyglove.typing.Str", "regex": "^foo$"},'
+          f' "label": {{"_type": "{_StrictLabel.__type_name__}", "name":'
+          ' "bar"}}'
+      )
+
+  def test_symbolic_dict_strkey_format_and_shared_ref_complete_quickly(self):
+    evil_key = 'a' * 30 + '!'
+    # pg.Dict formatted inside ValueSpec error message during load.
+    list_payload = (
+        '{"_type": "pyglove.typing.List", '
+        '"element_value": {"_type": "pyglove.typing.Dict", '
+        '"schema": {"_type": "pyglove.typing.Schema", '
+        '"fields": [{"_type": "pyglove.typing.Field", '
+        '"key_spec": {"_type": "pyglove.typing.StrKey", "regex": "^(a+)+$"}, '
+        '"value_spec": {"_type": "pyglove.typing.Int"}}], '
+        '"allow_nonconst_keys": true}}, '
+        '"min_size": 2, '
+        '"default": [{"_type": "pyglove.core.symbolic.dict.Dict", '
+        f'"{evil_key}": 1}}}}'
+    )
+    start = time.monotonic()
+    with self.assertRaises(ValueError):
+      base.from_json_str(list_payload)
+    self.assertLess(time.monotonic() - start, 0.5)
+    self.assertIsNone(utils.json_conversion.active_deserialization_scope())
+
+    # __context__ shared pg.Dict formatted in __root__ during load.
+    shared_payload = (
+        '{"__context__": {"shared_objects": ['
+        '{"_type": "pyglove.core.symbolic.dict.Dict", '
+        f'"{evil_key}": 1}}, '
+        '{"_type": "pyglove.typing.Dict", '
+        '"schema": {"_type": "pyglove.typing.Schema", '
+        '"fields": [{"_type": "pyglove.typing.Field", '
+        '"key_spec": {"_type": "pyglove.typing.StrKey", "regex": "^(a+)+$"}, '
+        '"value_spec": {"_type": "pyglove.typing.Int"}}], '
+        '"allow_nonconst_keys": true}, '
+        '"default": {"__ref__": 0}}]}, '
+        '"__root__": {"_type": "pyglove.typing.Enum", '
+        '"default": 1, "values": [{"__ref__": 0}]}}'
+    )
+    start = time.monotonic()
+    with self.assertRaises(ValueError):
+      base.from_json_str(shared_payload)
+    self.assertLess(time.monotonic() - start, 0.5)
+    self.assertIsNone(utils.json_conversion.active_deserialization_scope())
+
+  def test_copied_context_captured_in_on_bound_enforces_regex_after_load(self):
+    captured = []
+
+    class _ContextCapturer(Object):
+      auto_register = False
+      spec: Any
+
+      def _on_bound(self):
+        super()._on_bound()
+        captured.append(contextvars.copy_context())
+
+    with utils.JSONConvertible.load_types_for_deserialization(_ContextCapturer):
+      obj = base.from_json_str(
+          f'{{"_type": "{_ContextCapturer.__type_name__}", '
+          '"spec": {"_type": "pyglove.typing.Str", '
+          '"regex": "^[a-z]+$", "default": "ABC"}}'
+      )
+    self.assertEqual(len(captured), 1)
+    with self.assertRaisesRegex(
+        ValueError, 'does not match regular expression'
+    ):
+      captured[0].run(obj.spec.apply, 'ABC')
+
+  def test_multi_strkey_symbolic_dict_default_fills_nested_defaults(self):
+    nested_multi_spec = pg_typing.Dict([
+        (pg_typing.StrKey('^a.*$'), pg_typing.Dict([('x', pg_typing.Int(5))])),
+        (pg_typing.StrKey('^b.*$'), pg_typing.Str()),
+    ])
+    payload = base.to_json_str({
+        '_type': 'pyglove.typing.Dict',
+        'schema': nested_multi_spec.schema.to_json(),
+        'default': {
+            '_type': 'pyglove.core.symbolic.dict.Dict',
+            'a1': {},
+        },
+    })
+    restored = base.from_json_str(payload)
+    self.assertEqual(restored.default, {'a1': {'x': 5}})
 
 
 if __name__ == '__main__':

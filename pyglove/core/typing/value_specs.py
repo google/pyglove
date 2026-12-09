@@ -14,6 +14,7 @@
 """Concrete value specifications for field definition."""
 
 import abc
+import contextvars
 import copy
 import functools
 import inspect
@@ -36,6 +37,11 @@ from pyglove.core.typing.custom_typing import CustomTyping
 
 
 MISSING_VALUE = utils.MISSING_VALUE
+
+
+_pending_str_scope: 'contextvars.ContextVar[typing.Optional[typing.Any]]' = (
+    contextvars.ContextVar('_pending_str_scope', default=None)
+)
 
 
 class _FrozenValuePlaceholder(CustomTyping):
@@ -549,7 +555,21 @@ class Str(Generic, PrimitiveType):
       is_noneable: If True, None is acceptable.
       frozen: If True, values other than the default value is not accceptable.
     """
-    self._regex = re.compile(regex) if regex else None
+    scope = _pending_str_scope.get()
+    if scope is not None:
+      _pending_str_scope.set(None)
+    self._deserialization_scope = scope
+    if regex is None:
+      self._regex = None
+    elif isinstance(regex, str):
+      self._regex = re.compile(regex) if regex else None
+    elif isinstance(regex, re.Pattern) and isinstance(regex.pattern, str):
+      self._regex = re.compile(regex)
+    else:
+      raise TypeError(
+          'first argument must be string or compiled pattern, '
+          f'encountered: {regex!r}.'
+      )
     super().__init__(str, default, is_noneable=is_noneable, frozen=frozen)
 
   def to_json(self, **kwargs: typing.Any) -> typing.Dict[str, typing.Any]:  # pyrefly: ignore[bad-override]
@@ -564,9 +584,33 @@ class Str(Generic, PrimitiveType):
         **kwargs,
     )
 
+  @classmethod
+  def from_json(
+      cls, json_value: utils.JSONValueType, **kwargs: typing.Any
+  ) -> 'Str':
+    """Deserializes Str, tagging its regex with the active load scope."""
+    assert isinstance(json_value, dict)
+    with utils.json_conversion.deserialization_scope() as scope:
+      init_args: typing.Dict[str, typing.Any] = {}
+      for k, v in json_value.items():
+        if k == utils.JSONConvertible.TYPE_NAME_KEY:
+          continue
+        if not isinstance(k, str):
+          raise TypeError(f'keywords must be strings, got {k!r}.')
+        init_args[k] = utils.from_json(v, **kwargs)
+      token = _pending_str_scope.set(scope)
+      try:
+        return cls(**init_args)
+      finally:
+        _pending_str_scope.reset(token)
+
   def _validate(self, path: utils.KeyPath, value: str) -> None:
     """Validates applied value."""
-    if not self._regex:
+    if not self._regex or (
+        self._deserialization_scope is not None
+        and self._deserialization_scope
+        is utils.json_conversion.active_deserialization_scope()
+    ):
       return
     if not self._regex.match(value):
       raise ValueError(
@@ -582,12 +626,18 @@ class Str(Generic, PrimitiveType):
     """Returns regular expression for acceptable values."""
     return self._regex
 
+  @property
+  def deserialization_scope(self) -> typing.Optional[typing.Any]:
+    """Returns the deserialization scope token if created via from_json."""
+    return self._deserialization_scope
+
   def _extend(self, base: 'Str') -> None:  # pyrefly: ignore[bad-override]
     """Str specific extend."""
     if not self._regex:
       # NOTE(daiyip): we may want to check if child regex
       # is a stricter form of base regex in future.
       self._regex = base.regex
+      self._deserialization_scope = base.deserialization_scope
 
   def _is_compatible(self, other: 'Str') -> bool:  # pyrefly: ignore[bad-override]
     """Str specific compatibility check."""
@@ -634,6 +684,13 @@ class Str(Generic, PrimitiveType):
           '`pg.typing.Str` requires 1 argument as the regular expression for '
           f'matching the str value. Encountered: {type_args!r}.'
       )
+    if utils.json_conversion.is_binding_type_args_from_json():
+      with utils.json_conversion.deserialization_scope() as scope:
+        token = _pending_str_scope.set(scope)
+        try:
+          return cls(regex=type_args[0])
+        finally:
+          _pending_str_scope.reset(token)
     return cls(regex=type_args[0])
 
 
@@ -1782,12 +1839,120 @@ class Dict(Generic, ValueSpecBase):
     """Dict specific apply."""
     if not self._schema:
       return value
+    nonconst_keys = [k for k in self._schema.keys() if not k.is_const]
+    if (
+        len(nonconst_keys) > 1
+        and any(
+            isinstance(k, key_specs.StrKey) and k.is_skipping_regex_validation()
+            for k in nonconst_keys
+        )
+        and any(k not in self._schema for k in value)
+    ):
+      return self._apply_with_ambiguous_str_keys(
+          value, allow_partial, child_transform, root_path
+      )
     return self._schema.apply(
         value,
         allow_partial=allow_partial,
         child_transform=child_transform,
         root_path=root_path
     )
+
+  def _apply_with_ambiguous_str_keys(
+      self,
+      value: typing.Dict[typing.Any, typing.Any],
+      allow_partial: bool,
+      child_transform: typing.Callable[
+          [utils.KeyPath, Field, typing.Any], typing.Any
+      ],
+      root_path: utils.KeyPath,
+  ) -> typing.Dict[typing.Any, typing.Any]:
+    """Applies const and candidate dynamic fields without StrKey regexes."""
+    assert self._schema is not None
+    nonconst_fields = [
+        (ks, f) for ks, f in self._schema.items() if not ks.is_const
+    ]
+    dynamic_candidates = []
+    unmatched = []
+    for k in list(value.keys()):
+      if k in self._schema:
+        continue
+      candidates = [f for ks, f in nonconst_fields if ks.match(k)]
+      if not candidates:
+        unmatched.append(k)
+      else:
+        dynamic_candidates.append((k, candidates))
+    if unmatched:
+      raise KeyError(
+          f'Keys {unmatched} are not allowed in Schema. '
+          f"(parent='{root_path}')"
+      )
+
+    get_value = getattr(value, 'sym_getattr', value.get)
+    for key_spec, field in self._schema.items():
+      if not key_spec.is_const:
+        continue
+      key = str(key_spec)
+      field_value = get_value(key, MISSING_VALUE) if value else MISSING_VALUE
+      if MISSING_VALUE == field_value:
+        field_value = copy.deepcopy(field.default_value)
+      new_value = field.apply(
+          field_value,
+          allow_partial=allow_partial,
+          transform_fn=child_transform,
+          root_path=utils.KeyPath(key, root_path),
+      )
+      if key not in value or dict.__getitem__(value, key) is not new_value:
+        value[key] = new_value
+
+    for key, candidates in dynamic_candidates:
+      raw_value = get_value(key, MISSING_VALUE)
+      key_path = utils.KeyPath(key, root_path)
+      if len(candidates) == 1:
+        field = candidates[0]
+        field_value = (
+            copy.deepcopy(field.default_value)
+            if MISSING_VALUE == raw_value
+            else raw_value
+        )
+        new_value = field.apply(
+            field_value,
+            allow_partial=allow_partial,
+            transform_fn=child_transform,
+            root_path=key_path,
+        )
+      else:
+        matched = False
+        last_error = None
+        tried_specs = set()
+        new_value = raw_value
+        for field in candidates:
+          spec_id = id(field.value)
+          if spec_id in tried_specs:
+            continue
+          tried_specs.add(spec_id)
+          field_value = (
+              copy.deepcopy(field.default_value)
+              if MISSING_VALUE == raw_value
+              else copy.deepcopy(raw_value)
+          )
+          try:
+            new_value = field.apply(
+                field_value,
+                allow_partial=allow_partial,
+                transform_fn=child_transform,
+                root_path=key_path,
+            )
+            matched = True
+            break
+          except (TypeError, ValueError, KeyError) as e:
+            last_error = e
+        if not matched:
+          assert last_error is not None
+          raise last_error
+      if key not in value or dict.__getitem__(value, key) is not new_value:
+        value[key] = new_value
+    return value
 
   def _extend(self, base: 'Dict') -> None:  # pyrefly: ignore[bad-override]
     """Dict specific extension."""

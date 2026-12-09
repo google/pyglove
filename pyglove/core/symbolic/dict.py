@@ -158,20 +158,21 @@ class Dict(dict, base.Symbolic, pg_typing.CustomTyping):
     """
     # Remove symbolic marker if present.
     json_value.pop(utils.JSONConvertible.SYMBOLIC_MARKER, None)
-    return cls(
-        {
-            k: base.from_json(
-                v,
-                root_path=utils.KeyPath(k, root_path),
-                allow_partial=allow_partial,
-                **kwargs,
-            )
-            for k, v in json_value.items()
-        },
-        value_spec=value_spec,
-        root_path=root_path,
-        allow_partial=allow_partial,
-    )
+    with utils.json_conversion.deserialization_scope():
+      return cls(
+          {
+              k: base.from_json(
+                  v,
+                  root_path=utils.KeyPath(k, root_path),
+                  allow_partial=allow_partial,
+                  **kwargs,
+              )
+              for k, v in json_value.items()
+          },
+          value_spec=value_spec,
+          root_path=root_path,
+          allow_partial=allow_partial,
+      )
 
   def __init__(
       self,

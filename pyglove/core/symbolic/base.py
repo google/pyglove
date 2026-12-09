@@ -2086,9 +2086,16 @@ def from_json(
     trusted: If True (default, backward-compatible), the input JSON is treated
       as coming from a trusted source and arbitrary symbol resolution
       (`function`/`method`/`type` gadgets, `auto_import` via `_load_symbol`, and
-      opaque-object pickle) is allowed. If False, the input is treated as
-      untrusted so symbol resolution is restricted to the registry allowlist
-      only and opaque-object pickle is disabled. See b/522141119.
+      opaque-object pickle) is allowed. As defense-in-depth, regex matching on
+      JSON-deserialized `Str` and `StrKey` specs is skipped during the load call
+      itself, but subsequent operations on loaded objects (such as `clone()`,
+      `copy.deepcopy()`, `rebind()`, `apply()`, `freeze()`, or passing a
+      previously loaded schema as `value_spec`) still evaluate regexes, and
+      marshalled functions/callables can still execute during load. If False,
+      the input is treated as untrusted so symbol resolution is restricted to
+      the registry allowlist only (blocking `ValueSpec`, `KeySpec`, `Field`, and
+      `Schema`) and opaque-object pickle is disabled; `trusted=False` remains
+      the security boundary for untrusted JSON. See b/522141119.
     allowed_types: An optional tuple of types. If not None, the input is treated
       as untrusted (as with `trusted=False`) and every deserialized
       `pg.JSONConvertible` class must be a subclass of one of these types.
@@ -2107,46 +2114,47 @@ def from_json(
   if isinstance(json_value, Symbolic):
     return json_value
 
-  if (
-      trusted
-      and allowed_types is None
-      and utils.json_conversion.is_trusted_deserialization()
-  ):
-    return _from_json(
-        json_value,
-        context=context,
-        auto_symbolic=auto_symbolic,
-        auto_import=auto_import,
-        convert_unknown=convert_unknown,
-        allow_partial=allow_partial,
-        root_path=root_path,
-        value_spec=value_spec,
-        trusted=True,
-        allowed_types=None,
-        **kwargs,
-    )
+  with utils.json_conversion.deserialization_scope():
+    if (
+        trusted
+        and allowed_types is None
+        and utils.json_conversion.is_trusted_deserialization()
+    ):
+      return _from_json(
+          json_value,
+          context=context,
+          auto_symbolic=auto_symbolic,
+          auto_import=auto_import,
+          convert_unknown=convert_unknown,
+          allow_partial=allow_partial,
+          root_path=root_path,
+          value_spec=value_spec,
+          trusted=True,
+          allowed_types=None,
+          **kwargs,
+      )
 
-  # Security umbrella (b/522141119): under `trusted=False`, restrict symbol
-  # resolution to the registry allowlist only (force `auto_import=False`) and
-  # disable opaque-object pickle. The `deserialization_guard` scope is
-  # inherited by nested calls (together with any `allowed_types`), so it spans
-  # the whole recursive deserialization.
-  with utils.json_conversion.deserialization_guard(
-      trusted, allowed_types
-  ) as (trusted, allowed_types):
-    return _from_json(
-        json_value,
-        context=context,
-        auto_symbolic=auto_symbolic,
-        auto_import=auto_import,
-        convert_unknown=convert_unknown,
-        allow_partial=allow_partial,
-        root_path=root_path,
-        value_spec=value_spec,
-        trusted=trusted,
-        allowed_types=allowed_types,
-        **kwargs,
-    )
+    # Security umbrella (b/522141119): under `trusted=False`, restrict symbol
+    # resolution to the registry allowlist only (force `auto_import=False`) and
+    # disable opaque-object pickle. The `deserialization_guard` scope is
+    # inherited by nested calls (together with any `allowed_types`), so it spans
+    # the whole recursive deserialization.
+    with utils.json_conversion.deserialization_guard(
+        trusted, allowed_types
+    ) as (trusted, allowed_types):
+      return _from_json(
+          json_value,
+          context=context,
+          auto_symbolic=auto_symbolic,
+          auto_import=auto_import,
+          convert_unknown=convert_unknown,
+          allow_partial=allow_partial,
+          root_path=root_path,
+          value_spec=value_spec,
+          trusted=trusted,
+          allowed_types=allowed_types,
+          **kwargs,
+      )
 
 
 def _from_json(
@@ -2323,9 +2331,17 @@ def from_json_str(
     root_path: The symbolic path used for the deserialized root object.
     value_spec: The value spec for the symbolic list or dict.
     trusted: If True (default, backward-compatible), arbitrary symbol resolution
-      and opaque-object pickle are allowed. If False, the input is treated as
-      untrusted so symbol resolution is restricted to the registry allowlist
-      only and opaque-object pickle is disabled. See b/522141119.
+      and opaque-object pickle are allowed. As defense-in-depth, regex matching
+      on JSON-deserialized `Str` and `StrKey` specs is skipped during the load
+      call itself, but subsequent operations on loaded objects (such as
+      `clone()`, `copy.deepcopy()`, `rebind()`, `apply()`, `freeze()`, or
+      passing a previously loaded schema as `value_spec`) still evaluate
+      regexes, and marshalled functions/callables can still execute during load.
+      If False, the input is treated as untrusted so symbol resolution is
+      restricted to the registry allowlist only (blocking `ValueSpec`,
+      `KeySpec`, `Field`, and `Schema`) and opaque-object pickle is disabled;
+      `trusted=False` remains the security boundary for untrusted JSON. See
+      b/522141119.
     allowed_types: An optional tuple of types. If not None, the input is treated
       as untrusted (as with `trusted=False`) and every deserialized
       `pg.JSONConvertible` class must be a subclass of one of these types.

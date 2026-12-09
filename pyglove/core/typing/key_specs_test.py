@@ -13,6 +13,9 @@
 # limitations under the License.
 """Tests for pyglove.core.typing.key_specs."""
 
+import copy
+import pickle
+import re
 import unittest
 from pyglove.core import utils
 from pyglove.core.typing import key_specs as ks
@@ -87,6 +90,33 @@ class StrKeyTest(KeySpecTest):
   def test_json_conversion(self):
     self.assert_json_conversion(ks.StrKey())
     self.assert_json_conversion(ks.StrKey('a.*'))
+
+  def test_invalid_regex_and_untrusted(self):
+    self.assertIsNone(ks.StrKey('').regex)
+    with self.assertRaises(re.error):
+      ks.StrKey('[unclosed')
+    for bad_regex in (123, False, 0, [], {}):
+      with self.subTest(bad_regex=bad_regex):
+        with self.assertRaises(TypeError):
+          ks.StrKey(bad_regex)
+        with self.assertRaises(TypeError):
+          utils.from_json(
+              {'_type': 'pyglove.typing.StrKey', 'regex': bad_regex}
+          )
+    with self.assertRaisesRegex(TypeError, 'disallowed under trusted=False'):
+      utils.from_json(
+          {'_type': 'pyglove.typing.StrKey', 'regex': 'a.*'},
+          trusted=False,
+      )
+
+    # Deserialized StrKey supports deepcopy/pickle and enforces regex on match.
+    restored = utils.from_json(
+        {'_type': 'pyglove.typing.StrKey', 'regex': '^a.*$'}
+    )
+    self.assertTrue(restored.match('abc'))
+    self.assertFalse(restored.match('xyz'))
+    self.assertEqual(copy.deepcopy(restored), restored)
+    self.assertIsInstance(pickle.dumps(restored), bytes)
 
 
 class ListKeyTest(KeySpecTest):

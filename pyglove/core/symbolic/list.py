@@ -140,20 +140,21 @@ class List(list, base.Symbolic, pg_typing.CustomTyping):
     # Remove symbolic marker if present.
     if json_value and json_value[0] == utils.JSONConvertible.SYMBOLIC_MARKER:
       json_value.pop(0)
-    return cls(
-        [
-            base.from_json(
-                v,
-                root_path=utils.KeyPath(i, root_path),
-                allow_partial=allow_partial,
-                **kwargs,
-            )
-            for i, v in enumerate(json_value)
-        ],
-        value_spec=value_spec,
-        root_path=root_path,
-        allow_partial=allow_partial,
-    )
+    with utils.json_conversion.deserialization_scope():
+      return cls(
+          [
+              base.from_json(
+                  v,
+                  root_path=utils.KeyPath(i, root_path),
+                  allow_partial=allow_partial,
+                  **kwargs,
+              )
+              for i, v in enumerate(json_value)
+          ],
+          value_spec=value_spec,
+          root_path=root_path,
+          allow_partial=allow_partial,
+      )
 
   def __init__(
       self,

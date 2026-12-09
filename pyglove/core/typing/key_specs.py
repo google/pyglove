@@ -13,11 +13,17 @@
 # limitations under the License.
 """Concrete key specifications for field definition."""
 
+import contextvars
 import re
 from typing import Any, Dict, Optional
 
 from pyglove.core import utils
 from pyglove.core.typing.class_schema import KeySpec
+
+
+_pending_str_key_scope: 'contextvars.ContextVar[Optional[Any]]' = (
+    contextvars.ContextVar('_pending_str_key_scope', default=None)
+)
 
 
 class KeySpecBase(KeySpec):
@@ -142,13 +148,38 @@ class StrKey(NonConstKey):
         acceptable.
     """
     super().__init__()
-    self._regex = re.compile(regex) if regex else None
+    scope = _pending_str_key_scope.get()
+    if scope is not None:
+      _pending_str_key_scope.set(None)
+    self._deserialization_scope = scope
+    if regex is None:
+      self._regex = None
+    elif isinstance(regex, str):
+      self._regex = re.compile(regex) if regex else None
+    elif isinstance(regex, re.Pattern) and isinstance(regex.pattern, str):
+      self._regex = re.compile(regex)
+    else:
+      raise TypeError(
+          'first argument must be string or compiled pattern, '
+          f'encountered: {regex!r}.'
+      )
+
+  def is_skipping_regex_validation(self) -> bool:
+    """Returns True while inside the from_json() call that created this key."""
+    return (
+        self._regex is not None
+        and self._deserialization_scope is not None
+        and self._deserialization_scope
+        is utils.json_conversion.active_deserialization_scope()
+    )
 
   def match(self, key: Any) -> bool:
     """Whether this key spec can match against input key."""
     if not isinstance(key, str):
       return False
     if self._regex:
+      if self.is_skipping_regex_validation():
+        return True
       return self._regex.match(key) is not None
     return True
 
@@ -171,6 +202,26 @@ class StrKey(NonConstKey):
         exclude_default=True,
         **kwargs,
     )
+
+  @classmethod
+  def from_json(
+      cls, json_value: utils.JSONValueType, **kwargs: Any
+  ) -> 'StrKey':
+    """Deserializes StrKey, tagging its regex with the active load scope."""
+    assert isinstance(json_value, dict)
+    with utils.json_conversion.deserialization_scope() as scope:
+      init_args: Dict[str, Any] = {}
+      for k, v in json_value.items():
+        if k == utils.JSONConvertible.TYPE_NAME_KEY:
+          continue
+        if not isinstance(k, str):
+          raise TypeError(f'keywords must be strings, got {k!r}.')
+        init_args[k] = utils.from_json(v, **kwargs)
+      token = _pending_str_key_scope.set(scope)
+      try:
+        return cls(**init_args)
+      finally:
+        _pending_str_key_scope.reset(token)
 
   def __hash__(self):
     """Hash function."""
