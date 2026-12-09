@@ -61,6 +61,8 @@ class KeySpec(utils.Formattable, utils.JSONConvertible):
   are used internally to constrain list size and tuple items.
   """
 
+  allow_untrusted = False
+
   @property
   @abc.abstractmethod
   def is_const(self) -> bool:
@@ -353,6 +355,8 @@ class ValueSpec(utils.Formattable, utils.JSONConvertible):
 
   # pylint: enable=invalid-name
 
+  allow_untrusted = False
+
   @property
   @abc.abstractmethod
   def value_type(self) -> Union[
@@ -627,6 +631,7 @@ class Field(utils.Formattable, utils.JSONConvertible):
   """
 
   __serialization_key__ = 'pyglove.typing.Field'
+  allow_untrusted = False
 
   def __init__(
       self,
@@ -916,6 +921,7 @@ class Schema(utils.Formattable, utils.JSONConvertible):
   """
 
   __serialization_key__ = 'pyglove.typing.Schema'
+  allow_untrusted = False
 
   def __init__(
       self,

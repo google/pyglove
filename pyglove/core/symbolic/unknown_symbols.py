@@ -23,6 +23,7 @@ from pyglove.core.symbolic import object as pg_object
 class UnknownSymbol(pg_object.Object, pg_typing.CustomTyping):
   """Interface for symbolic representation of unknown symbols."""
   auto_register = False
+  allow_untrusted = False
 
   def custom_apply(self, *args, **kwargs) -> tuple[bool, Any]:
     """Bypass PyGlove type check."""

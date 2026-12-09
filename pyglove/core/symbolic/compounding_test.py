@@ -96,6 +96,18 @@ class BasicTest(unittest.TestCase):
     _ = b.z
     self.assertEqual(count['x'], 2)
 
+  def test_untrusted_from_json_rejects_compound(self):
+    @dataclasses.dataclass
+    class Foo:
+      x: int
+
+    @pg_compound
+    def foo(x) -> Foo:
+      return Foo(x)
+
+    with self.assertRaisesRegex(TypeError, 'disallowed under trusted=False'):
+      utils.from_json(utils.to_json(foo(1)), trusted=False)
+
 
 class UserClassTest(unittest.TestCase):
 

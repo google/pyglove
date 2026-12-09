@@ -1017,6 +1017,23 @@ class FunctorTest(unittest.TestCase):
 
     self.assertIsInstance(f(1, 2), Functor)
 
+  def test_auto_call_skipped_under_untrusted_deserialization(self):
+    calls = []
+
+    @pg_functor
+    def f(x):
+      calls.append(x)
+      return x
+
+    json_str = f(1).to_json_str()
+    with flags.auto_call_functors():
+      restored = pg_from_json_str(json_str, trusted=False)
+      self.assertEqual(calls, [])
+      self.assertEqual(pg_from_json_str(json_str), 1)
+    self.assertIsInstance(restored, Functor)
+    self.assertEqual(restored.x, 1)
+    self.assertEqual(calls, [1])
+
 
 if __name__ == '__main__':
   unittest.main()

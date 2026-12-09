@@ -21,6 +21,7 @@ import pickle
 import threading
 import typing
 import unittest
+from unittest import mock
 from pyglove.core.symbolic import unknown_symbols
 from pyglove.core.typing import inspect as pg_inspect
 from pyglove.core.utils import json_conversion
@@ -1026,6 +1027,319 @@ class TrustedDeserializationTest(unittest.TestCase):
       t.join(timeout=5)
     self.assertEqual(other_thread_results, [os.getpid])
     self.assertTrue(json_conversion.is_trusted_deserialization())
+
+
+class _TrustRegisteredChild(_TrustRegistered):
+  pass
+
+
+class _UntrustedDisallowed(_TrustRegistered):
+
+  allow_untrusted = False
+
+
+class _NestedTrustedLoader(json_conversion.JSONConvertible):
+
+  @classmethod
+  def from_json(cls, json_value, **kwargs):
+    del json_value, kwargs
+    return json_conversion.from_json(
+        {'_type': 'function', 'name': 'os.getpid'}, trusted=True
+    )
+
+  def to_json(self, **kwargs):
+    return self.to_json_dict({}, **kwargs)
+
+
+class _UntrustedScopeProbe(json_conversion.JSONConvertible):
+
+  @classmethod
+  def from_json(cls, json_value, **kwargs):
+    del json_value, kwargs
+    return not json_conversion.is_trusted_deserialization()
+
+  def to_json(self, **kwargs):
+    return self.to_json_dict({}, **kwargs)
+
+
+class _PickleCanary:
+
+  triggered = False
+
+  def __reduce__(self):
+    _PickleCanary.triggered = True
+    return (int, (0,))
+
+
+def _opaque_canary_payload():
+  payload = {
+      '_type': json_conversion._type_name(json_conversion._OpaqueObject),
+      'value': base64.encodebytes(pickle.dumps(_PickleCanary())).decode(),
+  }
+  _PickleCanary.triggered = False
+  return payload
+
+
+class UntrustedDeserializationGuardTest(unittest.TestCase):
+
+  def test_untrusted_never_unpickles_opaque_object(self):
+    with json_conversion.enable_opaque_pickle(True):
+      with self.assertRaises(TypeError):
+        json_conversion.from_json(_opaque_canary_payload(), trusted=False)
+    self.assertFalse(_PickleCanary.triggered)
+
+  def test_untrusted_never_unpickles_opaque_object_in_context(self):
+    payload = {
+        '__context__': {'shared_objects': [_opaque_canary_payload()]},
+        '__root__': {'__ref__': 0},
+    }
+    with self.assertRaises(TypeError):
+      json_conversion.from_json(payload, trusted=False)
+    self.assertFalse(_PickleCanary.triggered)
+
+  def test_untrusted_rejects_gadget_in_context(self):
+    payload = {
+        '__context__': {
+            'shared_objects': [{'_type': 'function', 'name': 'os.system'}]
+        },
+        '__root__': {'__ref__': 0},
+    }
+    with self.assertRaisesRegex(TypeError, 'trusted=False'):
+      json_conversion.from_json(payload, trusted=False)
+
+  def test_untrusted_allows_registered_class_in_context(self):
+    payload = {
+        '__context__': {
+            'shared_objects': [json_conversion.to_json(_TrustRegistered(3))]
+        },
+        '__root__': [{'__ref__': 0}, {'__ref__': 0}],
+    }
+    value = json_conversion.from_json(payload, trusted=False)
+    self.assertEqual(value, [_TrustRegistered(3), _TrustRegistered(3)])
+    self.assertIs(value[0], value[1])
+
+  def test_untrusted_rejects_exponential_shared_references(self):
+    for name, ref in [('positive', lambda i: i), ('negative', lambda _: -1)]:
+      shared_objects = [[0, 1]] + [
+          [{'__ref__': ref(i)}, {'__ref__': ref(i)}] for i in range(24)
+      ]
+      payload = {
+          '__context__': {'shared_objects': shared_objects},
+          '__root__': {'a': {'__ref__': ref(24)}},
+      }
+      with self.subTest(name):
+        with self.assertRaisesRegex(
+            TypeError, '^Shared object references expand to more than'
+        ):
+          json_conversion.from_json(copy.deepcopy(payload), trusted=False)
+        with self.assertRaisesRegex(
+            TypeError, '^Shared object references expand to more than'
+        ):
+          json_conversion.JSONConversionContext.from_json(
+              copy.deepcopy(payload['__context__']), trusted=False
+          )
+        value = json_conversion.from_json(copy.deepcopy(payload))
+        self.assertIs(value['a'][0], value['a'][1])
+
+  def test_allowed_types_rejects_shared_references(self):
+    payload = {
+        '__context__': {
+            'shared_objects': [
+                [1, 2],
+                [{'__ref__': 0}, {'__ref__': 0}],
+            ]
+        },
+        '__root__': {'a': {'__ref__': 1}, 'b': {'__ref__': 1}},
+    }
+    for allowed_types in [(_TrustRegistered,), ()]:
+      with self.subTest(allowed_types=allowed_types):
+        with self.assertRaisesRegex(TypeError, '^Shared object references'):
+          json_conversion.from_json(
+              payload, trusted=False, allowed_types=allowed_types
+          )
+
+  def test_trusted_fast_path_stays_trusted(self):
+    payload = json_conversion.to_json(
+        [_UntrustedScopeProbe(), _TrustRegistered(1)]
+    )
+    self.assertEqual(
+        json_conversion.from_json(copy.deepcopy(payload)),
+        [False, _TrustRegistered(1)],
+    )
+    self.assertEqual(
+        json_conversion.from_json(payload, trusted=False),
+        [True, _TrustRegistered(1)],
+    )
+    self.assertTrue(json_conversion.is_trusted_deserialization())
+
+  def test_untrusted_rejects_conversion_context_type(self):
+    payload = {
+        '_type': json_conversion._type_name(
+            json_conversion.JSONConversionContext
+        )
+    }
+    with self.assertRaisesRegex(TypeError, 'disallowed under trusted=False'):
+      json_conversion.from_json(payload, trusted=False)
+
+  def test_untrusted_rejects_disallowed_class(self):
+    payload = json_conversion.to_json(_UntrustedDisallowed(1))
+    with self.assertRaisesRegex(TypeError, 'disallowed under trusted=False'):
+      json_conversion.from_json(payload, trusted=False)
+
+  def test_trusted_accepts_disallowed_class(self):
+    payload = json_conversion.to_json(_UntrustedDisallowed(1))
+    self.assertEqual(
+        json_conversion.from_json(payload), _UntrustedDisallowed(1)
+    )
+
+  def test_untrusted_rejects_unregistered_type_with_convert_unknown(self):
+    with self.assertRaises(TypeError):
+      json_conversion.from_json(
+          {'_type': 'this.module.does.not.exist.SomeClass'},
+          trusted=False,
+          convert_unknown=True,
+      )
+
+  def test_untrusted_rejects_preresolved_callable_type(self):
+    payload = {'_type': lambda json_value, **kwargs: os.getpid()}
+    with self.assertRaisesRegex(TypeError, 'trusted=False'):
+      json_conversion.from_json(payload, trusted=False)
+
+  def test_untrusted_rejects_unresolved_factory_with_typename_resolved(self):
+    payload = {'_type': lambda json_value, **kwargs: os.getpid()}
+    with self.assertRaisesRegex(TypeError, 'Unresolved _type factory'):
+      json_conversion.from_json(
+          payload, trusted=False, _typename_resolved=True
+      )
+
+  def test_untrusted_revalidates_nested_types_resolved_as_trusted(self):
+    cases = [
+        (
+            _TrustRegistered(_UntrustedDisallowed(1)),
+            {'trusted': False},
+            "_UntrustedDisallowed' .*disallowed under trusted=False",
+        ),
+        (
+            _TrustRegisteredChild(_TrustRegistered(1)),
+            {'allowed_types': (_TrustRegisteredChild,)},
+            "_TrustRegistered' .*not in allowed_types",
+        ),
+    ]
+    for value, kwargs, error in cases:
+      with self.subTest(kwargs=kwargs):
+        payload = json_conversion.resolve_typenames(
+            json_conversion.to_json(value), trusted=True
+        )
+        with self.assertRaisesRegex(TypeError, error):
+          json_conversion.from_json(payload, **kwargs)
+
+  def test_untrusted_accepts_allowed_types_resolved_as_trusted(self):
+    value = _TrustRegistered(_TrustRegistered(1))
+    payload = json_conversion.resolve_typenames(
+        json_conversion.to_json(value), trusted=True
+    )
+    self.assertEqual(json_conversion.from_json(payload, trusted=False), value)
+
+  def test_untrusted_skips_subtree_validated_in_current_scope(self):
+    payload = json_conversion.resolve_typenames(
+        json_conversion.to_json(_TrustRegistered(_TrustRegistered(1))),
+        trusted=False,
+    )
+    with mock.patch.object(
+        json_conversion._ResolvedFactory, 'validate', autospec=True
+    ) as validate:
+      json_conversion.resolve_typenames(payload, trusted=False)
+    validate.assert_not_called()
+
+  def test_untrusted_revalidates_subtree_after_failed_validation(self):
+    json_value = json_conversion.to_json(
+        _TrustRegistered(_UntrustedDisallowed(1))
+    )
+    payloads = {
+        'unresolved': json_value,
+        'resolved_as_trusted': json_conversion.resolve_typenames(
+            copy.deepcopy(json_value), trusted=True
+        ),
+    }
+    for name, payload in payloads.items():
+      with self.subTest(name):
+        for _ in range(2):
+          with self.assertRaisesRegex(
+              TypeError,
+              "_UntrustedDisallowed' .*disallowed under trusted=False",
+          ):
+            json_conversion.resolve_typenames(payload, trusted=False)
+
+  def test_allowed_types_rejects_shared_object_reference(self):
+    context = json_conversion.JSONConversionContext.from_json(
+        {'shared_objects': [[1, 2]]}
+    )
+    for payload in [{'__ref__': 0}, {'a': [{'__ref__': 0}]}]:
+      for ctx in [None, context]:
+        with self.subTest(payload=payload, context=ctx):
+          with self.assertRaisesRegex(
+              TypeError, r'^Shared object references \(__ref__\)'
+          ):
+            json_conversion.from_json(
+                payload, context=ctx, allowed_types=()
+            )
+
+  def test_allowed_types_rejects_type_outside_allowlist(self):
+    payload = json_conversion.to_json(_TrustRegistered(1))
+    with self.assertRaisesRegex(TypeError, 'not in allowed_types'):
+      json_conversion.from_json(
+          payload, allowed_types=(_TrustRegisteredChild,)
+      )
+
+  def test_allowed_types_accepts_subclass(self):
+    payload = json_conversion.to_json(_TrustRegisteredChild(1))
+    value = json_conversion.from_json(
+        payload, allowed_types=(_TrustRegistered,)
+    )
+    self.assertIsInstance(value, _TrustRegisteredChild)
+    self.assertEqual(value.x, 1)
+
+  def test_allowed_types_implies_untrusted(self):
+    payload = {'_type': 'function', 'name': 'os.getpid'}
+    with self.assertRaisesRegex(TypeError, 'trusted=False'):
+      json_conversion.from_json(payload, allowed_types=(_TrustRegistered,))
+
+  def test_empty_allowed_types_rejects_typed_objects(self):
+    payload = json_conversion.to_json(_TrustRegistered(1))
+    with self.assertRaisesRegex(TypeError, 'not in allowed_types'):
+      json_conversion.from_json(payload, trusted=False, allowed_types=())
+
+  def test_empty_allowed_types_accepts_plain_json(self):
+    payload = {'a': [1, 'b', None], 'c': ['__tuple__', 2.5, True]}
+    self.assertEqual(
+        json_conversion.from_json(payload, trusted=False, allowed_types=()),
+        {'a': [1, 'b', None], 'c': (2.5, True)},
+    )
+
+  def test_nested_trusted_call_cannot_escalate(self):
+    payload = {'_type': json_conversion._type_name(_NestedTrustedLoader)}
+    with self.assertRaisesRegex(TypeError, 'trusted=False'):
+      json_conversion.from_json(payload, trusted=False)
+
+  def test_nested_trusted_call_runs_when_trusted(self):
+    payload = {'_type': json_conversion._type_name(_NestedTrustedLoader)}
+    self.assertIs(json_conversion.from_json(payload), os.getpid)
+
+  def test_nested_allowed_types_cannot_widen(self):
+    payload = json_conversion.to_json(_TrustRegistered(1))
+    with json_conversion.deserialization_guard(False, (_TrustRegisteredChild,)):
+      with self.assertRaisesRegex(TypeError, 'not in allowed_types'):
+        json_conversion.from_json(
+            payload, trusted=True, allowed_types=(_TrustRegistered,)
+        )
+
+  def test_guard_restores_state_on_error(self):
+    with self.assertRaises(TypeError):
+      json_conversion.from_json(
+          {'_type': 'function', 'name': 'os.system'}, trusted=False
+      )
+    self.assertTrue(json_conversion.is_trusted_deserialization())
+    self.assertTrue(json_conversion._opaque_pickle_enabled.get())
 
 
 if __name__ == '__main__':

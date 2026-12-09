@@ -54,6 +54,8 @@ class ClassWrapper(pg_object.Object, metaclass=ClassWrapperMeta):
   Please see :func:`pyglove.wrap` for details.
   """
 
+  allow_untrusted = False
+
   @property
   @abc.abstractmethod
   def sym_wrapped(self):

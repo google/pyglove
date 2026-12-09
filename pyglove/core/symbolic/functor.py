@@ -142,7 +142,10 @@ class Functor(pg_object.Object, utils.Functor):
 
   def __new__(cls, *args, **kwargs):
     instance = object.__new__(cls)
-    if flags.should_call_functors_during_init():
+    if (
+        flags.should_call_functors_during_init()
+        and utils.json_conversion.is_trusted_deserialization()
+    ):
       instance.__init__(*args, **kwargs)
       return instance()
     return instance

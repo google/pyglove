@@ -28,6 +28,8 @@ import pyglove.core.typing as pg_typing
 class Compound(Object):
   """Base class for compound objects."""
 
+  allow_untrusted = False
+
   @property
   @abc.abstractmethod
   def decomposed(self) -> Any:
