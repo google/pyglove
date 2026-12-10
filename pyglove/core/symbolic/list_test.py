@@ -286,7 +286,127 @@ class ListTest(unittest.TestCase):
     self.assertEqual(sl[::2], [123, 456])
     self.assertEqual(sl[::], [123, 2, 456])
     self.assertEqual(sl[-1:0:-1], [456, 2])
+    self.assertEqual(sl[::-1], [456, 2, 123])
+    self.assertEqual(sl[2::-2], [456, 123])
     del sl2
+
+  def test_getitem_slices_match_builtin(self):
+    indices = [
+        slice(None, None, -1),
+        slice(None, None, -2),
+        slice(2, None, -1),
+        slice(None, 0, -1),
+        slice(10, -10, -1),
+        slice(-10, None, -1),
+        slice(None, -1, -1),
+        slice(0, None, -1),
+        slice(3, 1, -1),
+        slice(1, 3, -1),
+        slice(2, 1),
+        slice(None),
+        slice(None, None, 2),
+    ]
+    for values in ([], [0], [0, 1, 2, 3], [0, 1, 2, 3, 4]):
+      sl = List(values)
+      for index in indices:
+        with self.subTest(values=values, index=index):
+          self.assertEqual(sl[index], values[index])
+
+  def test_setitem_slices_match_builtin(self):
+    values = [0, 1, 2, 3]
+    cases = [
+        (slice(None, None, -1), [6, 7, 8, 9]),
+        (slice(None, None, -2), [6, 7]),
+        (slice(2, None, -1), [6, 7, 8]),
+        (slice(8, -8, -2), [6, 7]),
+        (slice(2, 0, -2), [6]),
+        (slice(1, 3, -1), []),
+        (slice(None, -1, -1), []),
+        (slice(2, 1), [6, 7]),
+        (slice(2, 1), []),
+        (slice(10, 1), [6]),
+        (slice(0, 2), [6]),
+        (slice(0, 2), [6, 7, 8]),
+        (slice(None, None, 2), [6, 7]),
+    ]
+    for index, replacement in cases:
+      with self.subTest(index=index, replacement=replacement):
+        expected = values.copy()
+        expected[index] = replacement
+        sl = List(values)
+        sl[index] = replacement
+        self.assertEqual(sl, expected)
+
+    for values in ([], [0]):
+      for index in (slice(None, None, -1), slice(None, None, -2)):
+        with self.subTest(values=values, index=index):
+          replacement = [7] * len(values[index])
+          expected = values.copy()
+          expected[index] = replacement
+          sl = List(values)
+          sl[index] = replacement
+          self.assertEqual(sl, expected)
+
+  def test_setitem_extended_slice_size(self):
+    values = [0, 1, 2, 3]
+    for index in (
+        slice(None, None, -1),
+        slice(None, None, -2),
+        slice(1, 3, -1),
+        slice(None, None, 2),
+    ):
+      with self.subTest(index=index):
+        sl = List(values)
+        replacement = [7] * (len(values[index]) + 1)
+        with self.assertRaises(ValueError):
+          sl[index] = replacement
+        self.assertEqual(sl, values)
+
+  def test_zero_step_slice(self):
+    sl = List([0, 1, 2, 3])
+    with self.assertRaises(ValueError):
+      _ = sl[::0]
+    with self.assertRaises(ValueError):
+      sl[::0] = []
+    self.assertEqual(sl, [0, 1, 2, 3])
+
+  def test_slice_children_paths_and_notifications(self):
+    changes = []
+    sl = List(
+        [{'value': i} for i in range(4)],
+        value_spec=pg_typing.List(
+            pg_typing.Dict([('value', pg_typing.Int())])),
+        onchange_callback=changes.append,
+    )
+    expected = [{'value': i} for i in range(4)]
+    for index, replacement, updated_paths in (
+        (slice(None, None, -2), [{'value': 9}, {'value': 8}], {'[1]', '[3]'}),
+        (slice(2, 1), [{'value': 7}], {'[2]'}),
+    ):
+      with self.subTest(index=index):
+        changes.clear()
+        expected[index] = replacement
+        sl[index] = replacement
+        self.assertEqual(sl, expected)
+        self.assertEqual(len(changes), 1)
+        self.assertEqual({str(k) for k in changes[0]}, updated_paths)
+        for i, child in enumerate(sl):
+          self.assertIsInstance(child, Dict)
+          self.assertIs(child.sym_parent, sl)
+          self.assertEqual(child.sym_path, utils.KeyPath(i))
+
+    changes.clear()
+    with self.assertRaises(TypeError):
+      sl[::-2] = [{'value': 'bad'}, {'value': 8}, {'value': 9}]
+    self.assertEqual(sl, expected)
+    self.assertEqual(changes, [])
+
+    for kwargs in ({'sealed': True}, {'accessor_writable': False}):
+      with self.subTest(kwargs=kwargs):
+        sl = List([0, 1, 2, 3], **kwargs)
+        with self.assertRaises(base.WritePermissionError):
+          sl[::-1] = [4, 5, 6, 7]
+        self.assertEqual(sl, [0, 1, 2, 3])
 
   def test_delitem(self):
     # Delete an item from a schemaless dict.
