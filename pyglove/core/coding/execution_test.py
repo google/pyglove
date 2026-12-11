@@ -222,6 +222,77 @@ class EvaluateTest(unittest.TestCase):
           'raise SystemExit()', permission=permissions.CodePermission.ALL
       )
 
+  def test_empty_permission_not_treated_as_unrestricted(self):
+    empty = permissions.CodePermission(0)
+    self.assertEqual(execution.evaluate('1 + 2', permission=empty), 3)
+    with self.assertRaisesRegex(errors.CodeError, 'Assignment is not allowed'):
+      execution.evaluate('x = 1', permission=empty)
+    with self.assertRaisesRegex(errors.CodeError, 'Assignment is not allowed'):
+      execution.evaluate('del x', global_vars=dict(x=1), permission=empty)
+    with self.assertRaisesRegex(errors.CodeError, 'Call is not allowed'):
+      execution.evaluate('print(1)', permission=empty)
+    with self.assertRaisesRegex(errors.CodeError, '`import` is not allowed'):
+      execution.evaluate('import os', permission=empty)
+
+  def test_restricted_permission_blocks_bypass_vectors(self):
+    basic = permissions.CodePermission.BASIC
+    for code in [
+        "__import__('os').system('echo pwned')",
+        "exec('import os')",
+        "eval('1 + 1')",
+        "compile('1', '', 'eval')",
+        "open('/etc/passwd')",
+        "getattr((), '__class__')",
+        'globals()',
+        'locals()',
+        'vars()',
+        "type('Injected', (), {})",
+        "help('os')",
+        'license()',
+        'copyright()',
+        'credits()',
+        'exit()',
+        'quit()',
+        (
+            '[c for c in ().__class__.__base__.__subclasses__()'
+            " if c.__name__ == 'BuiltinImporter']"
+        ),
+        (
+            "g = (g.gi_frame.f_back.f_back.f_builtins['__import__']('os').name"
+            ' for _ in [1])\nlist(g)'
+        ),
+    ]:
+      with self.subTest(code=code):
+        with self.assertRaises(errors.CodeError):
+          execution.evaluate(code, permission=basic)
+
+  def test_basic_permission_allows_legitimate_code(self):
+    res = execution.evaluate(
+        inspect.cleandoc("""
+            nums = [i * 2 for i in range(4)]
+            total = sum(nums)
+            label = 'big' if total > 5 else 'small'
+            make_pair(label, total)
+            """),
+        global_vars=dict(make_pair=lambda a, b: (a, b)),
+        permission=permissions.CodePermission.BASIC,
+    )
+    self.assertEqual(res, ('big', 12))
+
+  def test_class_definition_without_import_permission(self):
+    cls = execution.evaluate(
+        inspect.cleandoc("""
+            class A:
+              x = 1
+            """),
+        permission=(
+            permissions.CodePermission.CLASS_DEFINITION
+            | permissions.CodePermission.ASSIGN
+        ),
+    )
+    self.assertTrue(inspect.isclass(cls))
+    self.assertEqual(cls.x, 1)
+
 
 @dataclasses.dataclass
 class Foo:

@@ -14,6 +14,7 @@
 """Python code execution."""
 
 import ast
+import builtins
 import contextlib
 import io
 import multiprocessing
@@ -33,6 +34,48 @@ STDOUT_KEY = '__stdout__'
 # Key in the returned dict that represents the final result.
 RESULT_KEY = '__result__'
 _TLS_CODE_RUN_CONTEXT = '__code_run_context__'
+
+# Builtins removed from `__builtins__` when `evaluate()` runs with a restricted
+# `CodePermission` (i.e. without `CodePermission.IMPORT`), to prevent bypassing
+# AST permission checks via dynamic imports, dynamic code execution, file I/O,
+# or reflection.
+_DISALLOWED_RESTRICTED_BUILTINS = frozenset({
+    '__import__',
+    '__loader__',
+    '__spec__',
+    'breakpoint',
+    'compile',
+    'copyright',
+    'credits',
+    'delattr',
+    'dir',
+    'eval',
+    'exec',
+    'exit',
+    'getattr',
+    'globals',
+    'hasattr',
+    'help',
+    'input',
+    'license',
+    'locals',
+    'memoryview',
+    'open',
+    'quit',
+    'setattr',
+    'type',
+    'vars',
+})
+
+
+def _restricted_builtins(
+    permission: permissions.CodePermission,
+) -> Dict[str, Any]:
+  """Returns a restricted builtins dict for non-IMPORT CodePermissions."""
+  disallowed = _DISALLOWED_RESTRICTED_BUILTINS
+  if not (permission & permissions.CodePermission.CLASS_DEFINITION):
+    disallowed = disallowed | {'__build_class__'}
+  return {k: v for k, v in vars(builtins).items() if k not in disallowed}
 
 
 @contextlib.contextmanager
@@ -65,9 +108,18 @@ def evaluate(
   """Executes Python code.
 
   Features:
-    * Fine-grained execution policy for limiting what APIs could be executed.
-      This eliminates the need for sandboxing.
-    * It exposes both the final results and intermediate results (variables).
+    * Fine-grained AST execution policy (`CodePermission`) for restricting
+      syntax and, when `CodePermission.IMPORT` is not granted, removing
+      dangerous builtins and dunder name/attribute access.
+    * Exposes both the final results and intermediate results (variables).
+
+  Security note:
+    In-process Python `exec()` with `CodePermission` is a best-effort syntactic
+    and builtins guard, NOT a security sandbox for untrusted or adversarial
+    input (for example, `str.format` attribute traversal or powerful methods on
+    caller-provided `global_vars` remain reachable). For untrusted code such as
+    LLM output, use a restricted AST value evaluator (without `exec()`) or an
+    OS-level sandbox.
 
   Args:
     code: Python code to run.
@@ -77,8 +129,8 @@ def evaluate(
     returns_stdout: If True, the stdout (a str) will be returned.
     outputs_intermediate: Applicable when returns_stdout is False. If True,
       intermediate output will be outputted as a dict, with the last line's
-      value accessible by key '__result__' and the std output accessible by
-      key '__stdout__'. Otherwise the value of the last line will be returned.
+      value accessible by key '__result__' and the std output accessible by key
+      '__stdout__'. Otherwise the value of the last line will be returned.
 
   Returns:
     The value of the last line of the code block. Or a dict of variable
@@ -87,10 +139,19 @@ def evaluate(
     stdout as a str.
   """
   # Set up the permission and context.
-  permission = permission or permissions.get_permission()
+  # Use `is None` rather than `or` so `CodePermission(0)` (deny all) is not
+  # silently treated as unset.
+  if permission is None:
+    permission = permissions.get_permission()
   ctx = dict(get_context())
   if global_vars:
     ctx.update(global_vars)
+  if (
+      permission is not None
+      and not (permission & permissions.CodePermission.IMPORT)
+      and '__builtins__' not in ctx
+  ):
+    ctx['__builtins__'] = _restricted_builtins(permission)
 
   # Parse the code str.
   code_block = parsing.parse(code, permission)
@@ -163,7 +224,13 @@ def sandbox_call(
     *args,
     timeout: Optional[float] = None,
     **kwargs) -> Any:
-  """Calls a function with sandboxing.
+  """Calls a function in a forked subprocess for crash/timeout isolation.
+
+  Security note:
+    This uses `multiprocessing` (`fork`) and `pickle` for process/timeout
+    isolation, NOT OS-level privilege sandboxing: the forked child inherits the
+    parent's credentials, memory, and filesystem access. Do not rely on this as
+    a security boundary for untrusted code.
 
   Args:
     func: Function to call.
@@ -278,9 +345,16 @@ def run(
   """Executes Python code.
 
   Features:
-    * Fine-grained execution policy for limiting what APIs could be executed.
-      This eliminates the need for sandboxing.
-    * It exposes both the final results and intermediate results (variables).
+    * Fine-grained AST execution policy (`CodePermission`) for restricting
+      syntax and, when `CodePermission.IMPORT` is not granted, removing
+      dangerous builtins and dunder name/attribute access.
+    * Exposes both the final results and intermediate results (variables).
+
+  Security note:
+    Neither `CodePermission` nor `sandbox=True` (`multiprocessing` fork +
+    `pickle`) provides a security boundary against untrusted or adversarial
+    code. For untrusted input (e.g. LLM output), use a restricted AST value
+    evaluator (without `exec()`) or an OS-level sandbox.
 
   Args:
     code: Python code to run.
@@ -289,8 +363,8 @@ def run(
     returns_stdout: If True, the stdout (a str) will be returned.
     outputs_intermediate: Applicable when returns_stdout is False. If True,
       intermediate output will be outputted as a dict, with the last line's
-      value accessible by key '__result__' and the std output accessible by
-      key '__stdout__'. Otherwise the value of the last line will be returned.
+      value accessible by key '__result__' and the std output accessible by key
+      '__stdout__'. Otherwise the value of the last line will be returned.
     sandbox: If True, run code in sandbox; If False, run code in current
       process. If None, run in sandbox first, if the output could not be
       serialized and pass to current process, run the code again in current
