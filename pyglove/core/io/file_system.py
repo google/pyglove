@@ -19,6 +19,7 @@ import fnmatch
 import glob as std_glob
 import io
 import os
+import posixpath
 import re
 import shutil
 from typing import Any, Literal, Optional, Union
@@ -723,8 +724,8 @@ class FsspecFileSystem(FileSystem):
     fs2, new_path_in_fs = fsspec.core.url_to_fs(newpath)
 
     if fs2.isdir(new_path_in_fs):
-      new_path_in_fs = os.path.join(
-          new_path_in_fs, os.path.basename(old_path_in_fs)
+      new_path_in_fs = posixpath.join(
+          new_path_in_fs, posixpath.basename(old_path_in_fs)
       )
 
     if fs1.__class__ == fs2.__class__:

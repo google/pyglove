@@ -636,6 +636,20 @@ class FsspecFileSystemTest(unittest.TestCase):
     file_system.copy(f'file://{local_path}', 'memory:///a/g')
     self.assertEqual(file_system.readfile('memory:///a/g', mode='rb'), b'abc')
 
+  def test_copy_between_filesystem_directories(self):
+    local_dir = pathlib.Path(self.tmp_dir)
+    file_system.copy('memory:///a/b/c', f'file://{local_dir}')
+    self.assertEqual((local_dir / 'c').read_bytes(), b'abc')
+
+    file_system.copy(f'file://{local_dir / "c"}', 'memory:///a/e')
+    self.assertEqual(self.fs.cat('/a/e/c'), b'abc')
+    self.assertEqual(self.fs.ls('/a/e', detail=False), ['/a/e/c'])
+
+  def test_copy_preserves_backslash_in_remote_filename(self):
+    self.fs.pipe(r'/a/b/name\part', b'contents')
+    file_system.copy(r'memory:///a/b/name\part', 'memory:///a/e')
+    self.assertEqual(self.fs.cat(r'/a/e/name\part'), b'contents')
+
   def test_getctime_getmtime(self):
     self.fs.touch('memory:///a/b/c_time')
     now = datetime.datetime.now()
