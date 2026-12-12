@@ -794,12 +794,21 @@ class Dict(dict, base.Symbolic, pg_typing.CustomTyping):
           '\'popitem\' cannot be performed on a Dict with value spec.')
     if base.treats_as_sealed(self):
       raise base.WritePermissionError('Cannot pop item from a sealed Dict.')
-    return super().popitem()
+    item = super().popitem()
+    value = item[1]
+    if isinstance(value, base.TopologyAware):
+      value.sym_setparent(None)
+      value.sym_setpath(utils.KeyPath())
+    return item
 
   def clear(self) -> None:
     """Removes all the keys in current dict."""
     if base.treats_as_sealed(self):
       raise base.WritePermissionError('Cannot clear a sealed Dict.')
+    for value in super().values():
+      if isinstance(value, base.TopologyAware):
+        value.sym_setparent(None)
+        value.sym_setpath(utils.KeyPath())
     value_spec = self._value_spec
     self._value_spec = None
     super().clear()
