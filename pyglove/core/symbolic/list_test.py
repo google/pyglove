@@ -619,6 +619,21 @@ class ListTest(unittest.TestCase):
     sl.reverse()
     self.assertEqual(sl, [3, inferred.ValueFromParentChain(), 2, 0])
 
+  def test_sym_path_after_reordering(self):
+    for operation in ('sort', 'reverse'):
+      with self.subTest(operation=operation):
+        root = Dict(rows=[dict(rank=2, data=[]), dict(rank=1, data=[])])
+        rows = root.rows
+        if operation == 'sort':
+          rows.sort(key=lambda row: row.rank)
+        else:
+          rows.reverse()
+        self.assertEqual(rows[0].rank, 1)
+        self.assertEqual(rows[0].sym_path, 'rows[0]')
+        self.assertEqual(rows[0].data.sym_path, 'rows[0].data')
+        self.assertEqual(rows[1].sym_path, 'rows[1]')
+        self.assertEqual(rows[1].data.sym_path, 'rows[1].data')
+
   def test_in(self):
     sl = List([0, 1, inferred.ValueFromParentChain()])
     self.assertIn(1, sl)
