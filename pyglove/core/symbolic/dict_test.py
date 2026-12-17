@@ -637,6 +637,74 @@ class DictTest(unittest.TestCase):
     sd.setdefault('x', 1)
     self.assertEqual(sd.sym_getattr('x'), inferred.ValueFromParentChain())
 
+  def test_setdefault_returns_stored_list(self):
+    sd = Dict()
+    value = sd.setdefault('items', [])
+    value.append(1)
+
+    self.assertEqual(sd, dict(items=[1]))
+    self.assertIs(value, sd['items'])
+    self.assertIsInstance(value, List)
+    self.assertIs(value.sym_parent, sd)
+
+  def test_setdefault_returns_stored_dict(self):
+    sd = Dict()
+    value = sd.setdefault('child', {})
+    value['answer'] = 42
+
+    self.assertEqual(sd, dict(child=dict(answer=42)))
+    self.assertIs(value, sd['child'])
+    self.assertIsInstance(value, Dict)
+    self.assertEqual(value.sym_path, utils.KeyPath('child'))
+
+  def test_setdefault_returns_cloned_symbolic_default(self):
+    source = Dict(child=List([1]))
+    destination = Dict()
+    value = destination.setdefault('child', source.child)
+    value.append(2)
+
+    self.assertEqual(destination, dict(child=[1, 2]))
+    self.assertEqual(source, dict(child=[1]))
+    self.assertIs(value, destination.child)
+    self.assertIsNot(value, source.child)
+    self.assertIs(value.sym_parent, destination)
+
+  def test_setdefault_returns_transformed_default(self):
+    sd = Dict.partial(value_spec=pg_typing.Dict([
+        ('number', pg_typing.Float())
+    ]))
+    value = sd.setdefault('number', 1)
+
+    self.assertIsInstance(value, float)
+    self.assertIs(value, sd.number)
+    self.assertEqual(value, 1.0)
+
+  def test_setdefault_returns_existing_symbolic_value(self):
+    sd = Dict(child=dict(answer=42))
+    child = sd.child
+    self.assertIs(sd.setdefault('child', {}), child)
+    self.assertEqual(sd.child, dict(answer=42))
+
+  def test_setdefault_returns_raw_inferred_value(self):
+    sd = Dict(number=1, child=Dict())
+    default = inferred.ValueFromParentChain()
+    value = sd.child.setdefault('number', default)
+
+    self.assertIs(value, sd.child.sym_getattr('number'))
+    self.assertEqual(sd.child.number, 1)
+    self.assertIs(sd.child.setdefault('number', 2), value)
+
+  def test_setdefault_with_missing_value_default(self):
+    sd = Dict()
+    self.assertIs(sd.setdefault('key', MISSING_VALUE), MISSING_VALUE)
+    self.assertNotIn('key', sd)
+
+    sd = Dict.partial(value_spec=pg_typing.Dict([
+        ('key', pg_typing.Int())
+    ]))
+    self.assertEqual(sd.setdefault('key', MISSING_VALUE), MISSING_VALUE)
+    self.assertEqual(sd.sym_getattr('key'), MISSING_VALUE)
+
   def test_update(self):
     sd = Dict(b=0, a=1, c=2)
     with flags.as_sealed():

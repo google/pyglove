@@ -808,13 +808,16 @@ class Dict(dict, base.Symbolic, pg_typing.CustomTyping):
       self.use_value_spec(value_spec, self._allow_partial)
 
   def setdefault(self, key: Union[str, int], default: Any = None) -> Any:
-    """Sets default as the value to key if not present."""
+    """Sets default as the value to key if not present.
+
+    Returns the stored symbolic value, including any conversion of default.
+    """
     value = pg_typing.MISSING_VALUE
     if key in self:
       value = self.sym_getattr(key)
     if value == pg_typing.MISSING_VALUE:
       self[key] = default
-      value = default
+      value = self.sym_getattr(key, pg_typing.MISSING_VALUE)
     return value
 
   def update(  # pyrefly: ignore[bad-override]
