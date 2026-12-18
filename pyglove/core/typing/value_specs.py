@@ -739,8 +739,9 @@ class Number(Generic, PrimitiveType):
 
   def _validate(self, path: utils.KeyPath, value: numbers.Number) -> None:
     """Validates applied value."""
-    if ((self._min_value is not None and value < self._min_value) or  # pyrefly: ignore[unsupported-operation]
-        (self._max_value is not None and value > self._max_value)):  # pyrefly: ignore[unsupported-operation]
+    # `not value >= min` rather than `value < min`, so that NaN is out of range.
+    if ((self._min_value is not None and not value >= self._min_value) or  # pyrefly: ignore[unsupported-operation]
+        (self._max_value is not None and not value <= self._max_value)):  # pyrefly: ignore[unsupported-operation]
       raise ValueError(
           utils.message_on_path(
               f'Value {value} is out of range '

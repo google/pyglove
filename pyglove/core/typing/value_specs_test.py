@@ -16,6 +16,7 @@ import contextvars
 import copy
 import datetime
 import inspect
+import math
 import pickle
 import re
 import sys
@@ -1182,6 +1183,17 @@ class FloatTest(ValueSpecTest):
     with self.assertRaisesRegex(
         ValueError, 'Value 1.0 is out of range \\(min=None, max=0.0\\).'):
       vs.Float(max_value=0.).apply(1.)
+
+  def test_apply_nan(self):
+    self.assertTrue(math.isnan(vs.Float().apply(float('nan'))))
+
+    for spec in (
+        vs.Float(min_value=0.),
+        vs.Float(max_value=1.),
+        vs.Float(min_value=0., max_value=1.),
+    ):
+      with self.assertRaisesRegex(ValueError, 'Value nan is out of range'):
+        spec.apply(float('nan'))
 
   def test_is_compatible(self):
     self.assertTrue(vs.Float().is_compatible(vs.Float()))
