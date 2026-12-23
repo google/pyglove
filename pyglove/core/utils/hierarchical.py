@@ -383,6 +383,20 @@ def canonicalize(src: Any, sparse_list_as_dict: bool = True) -> Any:
       `{'a.b': 1, 'a.b.c': True}`.
   """
 
+  return _canonicalize(src, sparse_list_as_dict)
+
+
+def _canonicalize(src: Any, sparse_list_as_dict: bool,
+                  merge_target: Any = None) -> Any:
+  """Canonicalizes a value, retaining index updates to existing lists."""
+  def _target_at(path):
+    target = merge_target
+    for key in path.keys:
+      if not isinstance(target, dict):
+        return None
+      target = target.get(key)
+    return target
+
   def _merge_fn(path, old_value, new_value):
     if old_value is not MISSING_VALUE and new_value is not MISSING_VALUE:
       raise KeyError(
@@ -406,7 +420,7 @@ def canonicalize(src: Any, sparse_list_as_dict: bool = True) -> Any:
         # Key is already canonical.
         # NOTE(daiyip): pass through sparse_list_as_dict to canonicalize
         # value to keep consistency with the container.
-        new_value = canonicalize(value, sparse_list_as_dict)
+        new_value = _canonicalize(value, sparse_list_as_dict, _target_at(path))
         if path.key not in canonical_dict:
           canonical_dict[path.key] = new_value
         else:
@@ -422,16 +436,15 @@ def canonicalize(src: Any, sparse_list_as_dict: bool = True) -> Any:
         for token in path.keys[:-1]:
           cur_dict[token] = dict()
           cur_dict = cur_dict[token]
-        cur_dict[path.key] = canonicalize(
-            value, sparse_list_as_dict)
+        cur_dict[path.key] = _canonicalize(
+            value, sparse_list_as_dict, _target_at(path))
         # merge dict is in-place.
         merge_tree(canonical_dict, sub_root, _merge_fn)
 
-    # NOTE(daiyip): We restore the list form of integer-keyed dict
-    # if its keys form a perfect range(0, N), unless sparse_list_as_dict is set.
+    # Even a contiguous prefix such as [0], [1] is an indexed patch
+    # when the destination is a list. Explicit lists still replace it.
     def _listify_dict_equivalent(p, v):
-      del p
-      if isinstance(v, dict):
+      if isinstance(v, dict) and not isinstance(_target_at(p), list):
         v = try_listify_dict_with_int_keys(v, not sparse_list_as_dict)[0]
       return v
 
@@ -512,7 +525,7 @@ def merge(value_list: List[Any],
       continue
     new_value = merge_tree(
         new_value,
-        canonicalize(value, sparse_list_as_dict=True),
+        _canonicalize(value, sparse_list_as_dict=True, merge_target=new_value),
         merge_fn)
 
   def _listify_dict_equivalent(p, v):
