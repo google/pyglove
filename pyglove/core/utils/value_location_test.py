@@ -478,6 +478,19 @@ class KeyPathSetTest(unittest.TestCase):
     self.assertIn('a.b', s1)
     self.assertIn('a.b.c', s1)
 
+  def test_add_intermediate_paths_to_existing_branch(self):
+    paths = KeyPathSet(['a.b.c'])
+    self.assertTrue(paths.add('a.b.c', include_intermediate=True))
+    self.assertEqual(paths, KeyPathSet(['', 'a', 'a.b', 'a.b.c']))
+    self.assertFalse(paths.add('a.b.c', include_intermediate=True))
+
+  def test_add_intermediate_paths_with_shared_prefix(self):
+    paths = KeyPathSet(['a[0].x', 'b.c'])
+    self.assertTrue(paths.add('a[0].y', include_intermediate=True))
+    self.assertEqual(
+        paths, KeyPathSet(['', 'a', 'a[0]', 'a[0].x', 'a[0].y', 'b.c'])
+    )
+
   def test_remove(self):
     s1 = KeyPathSet(
         ['a.b.c', 1, KeyPath([1, 'x']), 'a.b', 'c.d']

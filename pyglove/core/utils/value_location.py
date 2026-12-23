@@ -600,9 +600,9 @@ class KeyPathSet(formatting.Formattable):
     for key in path.keys:
       if key not in root:
         root[key] = {}
-        if include_intermediate:
-          root['$'] = True
-          updated = True
+      if include_intermediate and '$' not in root:
+        root['$'] = True
+        updated = True
       root = root[key]
 
     assert isinstance(root, dict), root
