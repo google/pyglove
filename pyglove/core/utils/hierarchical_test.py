@@ -620,6 +620,22 @@ class MergeTest(unittest.TestCase):
             'd': [1, 2, 3]
         })
 
+  def test_merge_list_prefix(self):
+    base = {'a': [0, 1, 2]}
+    self.assertEqual(
+        hierarchical.merge([base, {'a[0]': -1}]), {'a': [-1, 1, 2]})
+    for patch in ({'a[0]': 8, 'a[1]': 9}, {'a[1]': 9, 'a[0]': 8}):
+      self.assertEqual(hierarchical.merge([base, patch]), {'a': [8, 9, 2]})
+    self.assertEqual(base, {'a': [0, 1, 2]})
+
+  def test_merge_root_list_prefix(self):
+    self.assertEqual(hierarchical.merge([[0, 1], {'[0]': 8}]), [8, 1])
+
+  def test_merge_nested_list_prefix(self):
+    self.assertEqual(
+        hierarchical.merge([{'a': {'b': [0, 1]}}, {'a': {'b[0]': 8}}]),
+        {'a': {'b': [8, 1]}})
+
   def test_merge_list(self):
     # Merge list at root level.
     self.assertEqual(
