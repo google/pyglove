@@ -368,15 +368,12 @@ def format(   # pylint: disable=redefined-builtin
       # Always try compact representation if length is not too long.
       open_bracket, close_bracket = bracket_chars(
           BracketType.SQUARE if isinstance(value, list) else BracketType.ROUND)
-      s = [open_bracket]
-      s.append(', '.join([_format_child(elem) for elem in value]))
-      s.append(close_bracket)
-      s = [''.join(s)]
+      items = [_format_child(elem) for elem in value]
+      s = [open_bracket + ', '.join(items) + close_bracket]
       if not compact and len(s[-1]) > list_wrap_threshold:
         s = [f'{open_bracket}\n']
         s.append(',\n'.join([
-            _indent(_format_child(elem), root_indent + 1)
-            for elem in value
+            _indent(item, root_indent + 1) for item in items
         ]))
         s.append('\n')
         s.append(_indent(close_bracket, root_indent))

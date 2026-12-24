@@ -409,6 +409,26 @@ class FormatTest(unittest.TestCase):
         '{\'x\': <a/>}'
     )
 
+  def test_wrapped_sequences_format_each_item_once(self):
+    calls = []
+
+    def custom_format(value, root_indent):
+      if isinstance(value, int):
+        calls.append((value, root_indent))
+        return str(value)
+      return None
+
+    self.assertEqual(
+        formatting.format(
+            [(1, 2)],
+            compact=False,
+            list_wrap_threshold=3,
+            custom_format=custom_format,
+        ),
+        '[\n  (\n    1,\n    2\n  )\n]',
+    )
+    self.assertEqual(calls, [(1, 2), (2, 2)])
+
   def test_recursion(self):
     # Recursive dict.
     x = dict(x=1)
