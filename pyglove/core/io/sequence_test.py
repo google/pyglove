@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
 import os
 import pathlib
 import tempfile
@@ -76,23 +77,33 @@ class LineSequenceIOTest(unittest.TestCase):
 class MemorySequenceIOTest(unittest.TestCase):
 
   def test_pathlike_and_string_share_records(self):
-    path = pathlib.Path('pathlike-records.mem')
-    with sequence_io.open_sequence(
-        path, 'w', make_dirs_if_not_exist=False) as writer:
-      writer.add('first')
-    with sequence_io.open_sequence(
-        str(path), 'a', make_dirs_if_not_exist=False) as writer:
-      writer.add('second')
-    for reader_path in (path, str(path)):
-      with self.subTest(reader_path=reader_path):
-        with sequence_io.open_sequence(reader_path) as reader:
-          self.assertEqual(list(reader), ['first', 'second'])
+    @dataclasses.dataclass
+    class CustomPath:
+      name: str
 
-    with sequence_io.open_sequence(
-        str(path), 'w', make_dirs_if_not_exist=False) as writer:
-      writer.add('replacement')
-    with sequence_io.open_sequence(path) as reader:
-      self.assertEqual(list(reader), ['replacement'])
+      def __fspath__(self):
+        return self.name
+
+    for path in (pathlib.Path('pathlike-records.mem'),
+                 CustomPath('custom-pathlike-records.mem')):
+      with self.subTest(path=path):
+        path_string = os.fspath(path)
+        with sequence_io.open_sequence(
+            path, 'w', make_dirs_if_not_exist=False) as writer:
+          writer.add('first')
+        with sequence_io.open_sequence(
+            path_string, 'a', make_dirs_if_not_exist=False) as writer:
+          writer.add('second')
+        for reader_path in (path, path_string, type(path)(path_string)):
+          with self.subTest(reader_path=reader_path):
+            with sequence_io.open_sequence(reader_path) as reader:
+              self.assertEqual(list(reader), ['first', 'second'])
+
+        with sequence_io.open_sequence(
+            path_string, 'w', make_dirs_if_not_exist=False) as writer:
+          writer.add('replacement')
+        with sequence_io.open_sequence(type(path)(path_string)) as reader:
+          self.assertEqual(list(reader), ['replacement'])
 
   def test_read_write(self):
     with sequence_io.open_sequence('/file1.mem@123', 'w') as f:
