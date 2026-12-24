@@ -601,6 +601,9 @@ class List(list, base.Symbolic, pg_typing.CustomTyping):
 
     old_value = self.sym_getattr(index)
     super().__delitem__(index)
+    if isinstance(old_value, base.TopologyAware):
+      old_value.sym_setparent(None)
+      old_value.sym_setpath(utils.KeyPath())
 
     if flags.is_change_notification_enabled():
       self._notify_field_updates([
