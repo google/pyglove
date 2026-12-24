@@ -432,6 +432,22 @@ class ListTest(unittest.TestCase):
     sl.remove(inferred.ValueFromParentChain())
     self.assertEqual(sl, [])
 
+  def test_pop_detaches_child_before_index_is_reused(self):
+    events = []
+    rows = List([{'score': 1}, {'score': 2}], onchange_callback=events.append)
+    removed = rows.pop(0)
+    self.assertEqual(len(events), 1)
+    events.clear()
+
+    removed.score = 99
+    self.assertIsNone(removed.sym_parent)
+    self.assertEqual(removed.sym_path, utils.KeyPath())
+    self.assertEqual(rows[0].score, 2)
+    self.assertEqual(events, [])
+
+    rows[0].score = 3
+    self.assertEqual([str(path) for path in events[0]], ['[0].score'])
+
   def test_pop(self):
     sl = List([0, 1, 2])
     self.assertEqual(sl.pop(), 2)
