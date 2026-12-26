@@ -613,6 +613,16 @@ class FsspecFile(File):
     self._f.close()
 
 
+def _local_path(fs, path):
+  """Returns the local path behind directory wrappers, if any."""
+  while isinstance(fs, fsspec.get_filesystem_class('dir')):
+    path = fs._join(path)  # pylint: disable=protected-access
+    fs = fs.fs
+  if isinstance(fs, fsspec.get_filesystem_class('file')):
+    return path
+  return None
+
+
 class FsspecFileSystem(FileSystem):
   """File system based on fsspec."""
 
@@ -729,6 +739,15 @@ class FsspecFileSystem(FileSystem):
     if fs1 == fs2:
       fs1.copy(old_path_in_fs, new_path_in_fs)
     else:
+      # Distinct directory roots can still refer to the same local file.
+      src = _local_path(fs1, old_path_in_fs)
+      dst = _local_path(fs2, new_path_in_fs)
+      if src is not None and dst is not None:
+        try:
+          if os.path.samefile(src, dst):
+            raise shutil.SameFileError(f'{src!r} and {dst!r} are the same file')
+        except FileNotFoundError:
+          pass  # The destination may not exist yet.
       with fs1.open(old_path_in_fs, 'rb') as f1:
         with fs2.open(new_path_in_fs, 'wb') as f2:
           while True:

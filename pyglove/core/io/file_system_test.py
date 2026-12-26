@@ -636,6 +636,21 @@ class FsspecFileSystemTest(unittest.TestCase):
     file_system.copy(f'file://{local_path}', 'memory:///a/g')
     self.assertEqual(file_system.readfile('memory:///a/g', mode='rb'), b'abc')
 
+  def test_copy_between_overlapping_local_roots(self):
+    root = pathlib.Path(self.tmp_dir).resolve()
+    sub = root / 'sub'
+    sub.mkdir()
+    source = sub / 'data'
+    source.write_bytes(b'hello')
+    oldpath = f'dir://sub/data::{root.as_uri()}'
+    with self.assertRaises(shutil.SameFileError):
+      file_system.copy(oldpath, f'dir://data::{sub.as_uri()}')
+    self.assertEqual(source.read_bytes(), b'hello')
+
+    file_system.copy(oldpath, f'dir://copy::{sub.as_uri()}')
+    self.assertEqual((sub / 'copy').read_bytes(), b'hello')
+    self.assertEqual(source.read_bytes(), b'hello')
+
   def test_copy_between_directory_filesystems(self):
     self.fs.pipe('/source/input', b'new')
     self.fs.pipe('/source/output', b'keep')
