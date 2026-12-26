@@ -24,7 +24,7 @@ from pyglove.core.utils import thread_local
 
 
 class TimeIt:
-  """Context manager for timing the execution of a code block."""
+  """Single-use context manager for timing the execution of a code block."""
 
   @dataclasses.dataclass(frozen=True)
   class Status(json_conversion.JSONConvertible):
@@ -225,6 +225,9 @@ class TimeIt:
     return result
 
   def __enter__(self):
+    # Reject reuse before modifying the parent or thread-local context.
+    if self.has_started or self.has_ended:
+      raise RuntimeError('A TimeIt context can only be entered once.')
     parent = thread_local.thread_local_get('__timing_context__', None)
     if parent is not None:
       parent.add(self)
@@ -243,5 +246,5 @@ class TimeIt:
 
 
 def timeit(name: str = '') -> TimeIt:
-  """Context manager to time a block of code."""
+  """Creates a single-use context manager to time a block of code."""
   return TimeIt(name)
