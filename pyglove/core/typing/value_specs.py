@@ -716,6 +716,11 @@ class Number(Generic, PrimitiveType):
       is_noneable: If True, None is acceptable.
       frozen: If True, values other than the default value is not accceptable.
     """
+    # A NaN bound is not equal to itself. Every comparison with it is false, so
+    # a spec with such a bound would reject every value.
+    for name, bound in (('min_value', min_value), ('max_value', max_value)):
+      if bound is not None and bound != bound:  # pyrefly: ignore[unsupported-operation]
+        raise ValueError(f'"{name}" must not be NaN.')
     if (min_value is not None and max_value is not None and
         min_value > max_value):  # pyrefly: ignore[unsupported-operation]
       raise ValueError(

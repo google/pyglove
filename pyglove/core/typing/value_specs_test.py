@@ -1195,6 +1195,20 @@ class FloatTest(ValueSpecTest):
       with self.assertRaisesRegex(ValueError, 'Value nan is out of range'):
         spec.apply(float('nan'))
 
+  def test_nan_bound(self):
+    nan = float('nan')
+    for name, kwargs in (
+        ('min_value', dict(min_value=nan)),
+        ('max_value', dict(max_value=nan)),
+        ('min_value', dict(min_value=nan, max_value=1.)),
+        ('max_value', dict(min_value=0., max_value=nan)),
+    ):
+      with self.assertRaisesRegex(ValueError, f'"{name}" must not be NaN'):
+        vs.Float(**kwargs)
+
+    inf = float('inf')
+    self.assertEqual(vs.Float(min_value=-inf, max_value=inf).apply(inf), inf)
+
   def test_is_compatible(self):
     self.assertTrue(vs.Float().is_compatible(vs.Float()))
     self.assertTrue(vs.Float().noneable().is_compatible(vs.Float()))
