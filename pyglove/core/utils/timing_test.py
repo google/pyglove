@@ -13,10 +13,12 @@
 # limitations under the License.
 import time
 import unittest
+from unittest import mock
 
 from pyglove.core.symbolic import error_info  # pylint: disable=unused-import
 from pyglove.core.utils import json_conversion
 from pyglove.core.utils import timing
+from pyglove.core.utils import thread_local
 
 
 class TimeItTest(unittest.TestCase):
@@ -92,6 +94,54 @@ class TimeItTest(unittest.TestCase):
     status2 = json_conversion.from_json(json_dict)
     self.assertIsNot(status2, status)
     self.assertEqual(status2, status)
+
+  def test_sequential_reentry(self):
+    with mock.patch.object(timing.time, 'time', side_effect=[10, 12, 20, 23]):
+      with timing.timeit('node') as t:
+        pass
+      with self.assertRaisesRegex(RuntimeError, 'entered once'):
+        with t:
+          self.fail('A completed timer must not be entered again.')
+      self.assertEqual(t.elapse, 2)
+      self.assertTrue(t.has_ended)
+      self.assertIsNone(
+          thread_local.thread_local_get('__timing_context__', None)
+      )
+      with timing.timeit('fresh') as fresh:
+        pass
+      self.assertEqual(fresh.elapse, 3)
+      self.assertEqual(fresh.children, [])
+
+  def test_nested_reentry_preserves_parent(self):
+    parent = timing.timeit('parent')
+    child = timing.timeit('child')
+    with parent:
+      with child:
+        with self.assertRaisesRegex(RuntimeError, 'entered once'):
+          with parent:
+            self.fail('An active timer must not be entered again.')
+        self.assertIs(
+            thread_local.thread_local_get('__timing_context__', None), child
+        )
+        self.assertEqual(child.children, [])
+        self.assertEqual(parent.children, [child])
+      self.assertIs(
+          thread_local.thread_local_get('__timing_context__', None), parent
+      )
+    self.assertIsNone(
+        thread_local.thread_local_get('__timing_context__', None)
+    )
+    self.assertEqual(set(parent.status()), {'parent', 'parent.child'})
+
+  def test_ended_before_enter(self):
+    t = timing.timeit('node')
+    t.end()
+    with self.assertRaisesRegex(RuntimeError, 'entered once'):
+      with t:
+        self.fail('An ended timer must not be entered.')
+    self.assertIsNone(
+        thread_local.thread_local_get('__timing_context__', None)
+    )
 
   def test_timeit_with_error(self):
     with self.assertRaises(ValueError):
