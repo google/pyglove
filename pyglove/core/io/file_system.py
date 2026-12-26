@@ -613,6 +613,16 @@ class FsspecFile(File):
     self._f.close()
 
 
+def _local_path(fs, path):
+  """Returns the local path behind directory wrappers, if any."""
+  while isinstance(fs, fsspec.get_filesystem_class('dir')):
+    path = fs._join(path)  # pylint: disable=protected-access
+    fs = fs.fs
+  if isinstance(fs, fsspec.get_filesystem_class('file')):
+    return path
+  return None
+
+
 class FsspecFileSystem(FileSystem):
   """File system based on fsspec."""
 
@@ -696,10 +706,9 @@ class FsspecFileSystem(FileSystem):
     assert fsspec is not None, '`fsspec` is not installed.'
     fs, old_path = fsspec.core.url_to_fs(oldpath)
     fs2, new_path = fsspec.core.url_to_fs(newpath)
-    if fs.__class__ != fs2.__class__:
+    if fs != fs2:
       raise ValueError(
-          f'Rename across different filesystems is not supported: '
-          f'{type(fs)} vs {type(fs2)}'
+          'Rename across different filesystems is not supported.'
       )
     fs.rename(old_path, new_path)
 
@@ -727,9 +736,18 @@ class FsspecFileSystem(FileSystem):
           new_path_in_fs, os.path.basename(old_path_in_fs)
       )
 
-    if fs1.__class__ == fs2.__class__:
+    if fs1 == fs2:
       fs1.copy(old_path_in_fs, new_path_in_fs)
     else:
+      # Distinct directory roots can still refer to the same local file.
+      src = _local_path(fs1, old_path_in_fs)
+      dst = _local_path(fs2, new_path_in_fs)
+      if src is not None and dst is not None:
+        try:
+          if os.path.samefile(src, dst):
+            raise shutil.SameFileError(f'{src!r} and {dst!r} are the same file')
+        except FileNotFoundError:
+          pass  # The destination may not exist yet.
       with fs1.open(old_path_in_fs, 'rb') as f1:
         with fs2.open(new_path_in_fs, 'wb') as f2:
           while True:
