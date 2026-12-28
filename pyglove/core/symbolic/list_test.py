@@ -373,6 +373,21 @@ class ListTest(unittest.TestCase):
       self.assertIs(child.sym_parent, sl)
       self.assertEqual(str(child.sym_path), f'[{i}]')
 
+  def test_inplace_add_self(self):
+    changes = []
+    sl = List([{'x': 1}], onchange_callback=changes.append)
+    original = sl[0]
+    sl += sl
+    self.assertEqual(len(sl), 2)
+    self.assertIs(sl[0], original)
+    self.assertIsNot(sl[1], original)
+    self.assertEqual(len(changes), 1)
+    for i, child in enumerate(sl):
+      self.assertIs(child.sym_parent, sl)
+      self.assertEqual(str(child.sym_path), f'[{i}]')
+    sl[1]['x'] = 2
+    self.assertEqual(original['x'], 1)
+
   def test_inplace_add_constraints(self):
     sl = List([1], value_spec=pg_typing.List(pg_typing.Int(), max_size=2))
     with self.assertRaises(TypeError):
