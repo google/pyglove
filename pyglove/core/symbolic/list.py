@@ -616,6 +616,11 @@ class List(list, base.Symbolic, pg_typing.CustomTyping):
     concatenated.extend(other)
     return concatenated
 
+  def __iadd__(self, other: Iterable[Any]) -> 'List':
+    """Extends this symbolic list in place."""
+    self.extend(other)
+    return self
+
   def __mul__(self, n: int) -> 'List':  # pyrefly: ignore[bad-override]
     """Returns a repeated Lit of self."""
     result = List()

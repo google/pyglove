@@ -360,6 +360,45 @@ class ListTest(unittest.TestCase):
         base.WritePermissionError, 'Cannot extend a sealed List.'):
       sl.extend([0, 1])
 
+  def test_inplace_add(self):
+    changes = []
+    sl = List([], onchange_callback=changes.append)
+    original = sl
+    sl += ({'x': i} for i in range(2))
+    self.assertIs(sl, original)
+    self.assertEqual(len(changes), 1)
+    self.assertEqual(sl, [{'x': 0}, {'x': 1}])
+    for i, child in enumerate(sl):
+      self.assertIsInstance(child, Dict)
+      self.assertIs(child.sym_parent, sl)
+      self.assertEqual(str(child.sym_path), f'[{i}]')
+
+  def test_inplace_add_self(self):
+    changes = []
+    sl = List([{'x': 1}], onchange_callback=changes.append)
+    original = sl[0]
+    sl += sl
+    self.assertEqual(len(sl), 2)
+    self.assertIs(sl[0], original)
+    self.assertIsNot(sl[1], original)
+    self.assertEqual(len(changes), 1)
+    for i, child in enumerate(sl):
+      self.assertIs(child.sym_parent, sl)
+      self.assertEqual(str(child.sym_path), f'[{i}]')
+    sl[1]['x'] = 2
+    self.assertEqual(original['x'], 1)
+
+  def test_inplace_add_constraints(self):
+    sl = List([1], value_spec=pg_typing.List(pg_typing.Int(), max_size=2))
+    with self.assertRaises(TypeError):
+      sl += ['bad']
+    with self.assertRaises(ValueError):
+      sl += [2, 3]
+    sl.seal()
+    with self.assertRaises(base.WritePermissionError):
+      sl += [2]
+    self.assertEqual(sl, [1])
+
   def test_concatenate(self):
     sl = List([0]) + List([inferred.ValueFromParentChain()])
     self.assertIsInstance(sl, List)
