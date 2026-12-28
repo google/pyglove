@@ -156,6 +156,8 @@ class TimeIt:
   def start(self):
     """Starts timing."""
     self._start_time = time.time()
+    self._end_time = None
+    self._error = None
 
   def end(self, error: Optional[BaseException] = None) -> bool:
     """Ends timing."""

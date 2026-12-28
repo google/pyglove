@@ -37,6 +37,12 @@ class TimeItTest(unittest.TestCase):
     self.assertFalse(tc.end())
     self.assertEqual(tc.elapse, elapse1)
 
+    # Reusing the same context starts a fresh measurement.
+    tc.start()
+    self.assertFalse(tc.has_ended)
+    self.assertTrue(tc.end())
+    self.assertGreaterEqual(tc.elapse, 0)
+
   def test_timeit(self):
     with timing.timeit('node') as t:
       self.assertEqual(t.name, 'node')
