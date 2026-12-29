@@ -472,13 +472,15 @@ class List(list, base.Symbolic, pg_typing.CustomTyping):
       for i in reversed(keys_to_remove):
         list.__delitem__(self, i)
 
-    # Update paths for children.
+    self._reindex_children()
+    if self._onchange_callback is not None:
+      self._onchange_callback(field_updates)
+
+  def _reindex_children(self) -> None:
+    """Update the paths of children whose indices have changed."""
     for idx, item in self.sym_items():
       if isinstance(item, base.TopologyAware) and item.sym_path.key != idx:
         item.sym_setpath(utils.KeyPath(idx, self.sym_path))
-
-    if self._onchange_callback is not None:
-      self._onchange_callback(field_updates)
 
   def _parse_slice(self, index: slice) -> Tuple[int, int, int]:
     start = index.start if index.start is not None else 0
@@ -725,13 +727,18 @@ class List(list, base.Symbolic, pg_typing.CustomTyping):
     """Sorts the items of the list in place.."""
     if base.treats_as_sealed(self):
       raise base.WritePermissionError('Cannot sort a sealed List.')
-    super().sort(key=key, reverse=reverse)
+    try:
+      super().sort(key=key, reverse=reverse)
+    finally:
+      # A failed comparison can leave a partially sorted list.
+      self._reindex_children()
 
   def reverse(self) -> None:
     """Reverse the elements of the list in place."""
     if base.treats_as_sealed(self):
       raise base.WritePermissionError('Cannot reverse a sealed List.')
     super().reverse()
+    self._reindex_children()
 
   def custom_apply(
       self,
