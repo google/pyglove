@@ -634,6 +634,19 @@ class ListTest(unittest.TestCase):
         self.assertEqual(rows[1].sym_path, 'rows[1]')
         self.assertEqual(rows[1].data.sym_path, 'rows[1].data')
 
+  def test_sym_path_after_failed_sort(self):
+    root = Dict(rows=[
+        dict(rank=rank, data=[dict(index=i)])
+        for i, rank in enumerate([3, 1, 2, 'x'])
+    ])
+    with self.assertRaises(TypeError):
+      root.rows.sort(key=lambda row: row.rank)
+
+    # A failed comparison may leave the list partially sorted.
+    for row in root.rows:
+      child = row.data[0]
+      self.assertIs(root.sym_get(child.sym_path), child)
+
   def test_in(self):
     sl = List([0, 1, inferred.ValueFromParentChain()])
     self.assertIn(1, sl)
