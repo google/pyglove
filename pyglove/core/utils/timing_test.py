@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import json
 import time
 import unittest
 
@@ -109,6 +110,21 @@ class TimeItTest(unittest.TestCase):
     self.assertTrue(t1.has_error)
     self.assertTrue(r['node.child.grandchild'].has_error)
     self.assertTrue(t2.has_error)
+
+  def test_resume_summary_after_json_round_trip(self):
+    summary = timing.TimeIt.StatusSummary()
+    for error in (ValueError, TypeError, ValueError):
+      with self.assertRaises(error):
+        with timing.timeit('task') as timer:
+          raise error('failure')
+      summary.aggregate(timer.status())
+      # JSON decoding restores an ordinary dict for the error counts.
+      summary = timing.TimeIt.StatusSummary.from_json(
+          json.loads(json.dumps(summary.to_json()))
+      )
+    entry = summary.breakdown['task']
+    self.assertEqual(entry.num_failed, 3)
+    self.assertEqual(entry.error_tags, {'ValueError': 2, 'TypeError': 1})
 
   def test_timeit_summary(self):
     summary = timing.TimeIt.StatusSummary()
