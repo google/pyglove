@@ -363,6 +363,13 @@ class FlattenTest(unittest.TestCase):
             'c': None
         })
 
+    # Literal dotted keys must stay distinct from nested paths in tuples.
+    pair = ({'a.b': 1, 'a': {'b': 2}}, ({'a.b': 3},))
+    self.assertEqual(
+        hierarchical.flatten(pair, flatten_complex_keys=False),
+        ({'[a.b]': 1, 'a.b': 2}, ({'[a.b]': 3},)),
+    )
+
     # Test tuples:
     self.assertEqual(hierarchical.flatten((1, True)), (1, True))
     self.assertEqual(
