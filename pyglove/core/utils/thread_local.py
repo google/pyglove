@@ -35,7 +35,7 @@ def thread_local_value_scope(
   finally:
     if has_key:
       thread_local_set(key, previous_value)
-    else:
+    elif thread_local_has(key):
       thread_local_del(key)
 
 
