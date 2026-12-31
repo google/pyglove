@@ -14,6 +14,7 @@
 """Injecting and manipulating values through context managers."""
 
 import contextlib
+import contextvars
 import dataclasses
 import inspect
 import threading
@@ -23,7 +24,6 @@ from pyglove.core.utils import missing
 
 RAISE_IF_HAS_ERROR = (missing.MISSING_VALUE,)
 _TLS_KEY_CONTEXTUAL_OVERRIDES = '__contextual_overrides__'
-_global_contextual_overrides = threading.local()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -42,6 +42,22 @@ class ContextualOverride:
   override_attrs: bool = False
 
 
+_global_contextual_overrides: contextvars.ContextVar[
+    Optional[dict[str, ContextualOverride]]
+] = contextvars.ContextVar('contextual_overrides', default=None)
+
+
+@contextlib.contextmanager
+def _override_scope(variables):
+  previous = _global_contextual_overrides.get() or {}
+  current = _merge_overrides(previous, variables)
+  token = _global_contextual_overrides.set(current)
+  try:
+    yield current
+  finally:
+    _global_contextual_overrides.reset(token)
+
+
 def contextual_override(
     *,
     cascade: bool = False,
@@ -50,8 +66,8 @@ def contextual_override(
 ) -> ContextManager[dict[str, ContextualOverride]]:
   """Context manager to provide contextual values under a scope.
 
-  Please be aware that contextual value override are per-thread. If you want
-  to propagate the contextual value override to other threads, please obtain
+  Async tasks inherit overrides at creation and can nest independent scopes.
+  To propagate contextual values to other threads, obtain
   a wrapper function for a user function using
   `pg.with_contextual_override(func)`.
 
@@ -72,7 +88,7 @@ def contextual_override(
     if not isinstance(v, ContextualOverride):
       v = ContextualOverride(v, cascade, override_attrs)
     vs[k] = v
-  return contextual_scope(_global_contextual_overrides, **vs)
+  return _override_scope(vs)
 
 
 def with_contextual_override(func: Callable[..., Any]) -> Callable[..., Any]:
@@ -103,7 +119,7 @@ def with_contextual_override(func: Callable[..., Any]) -> Callable[..., Any]:
 
 def get_contextual_override(var_name: str) -> Optional[ContextualOverride]:
   """Returns the overriden contextual value in current scope."""
-  return get_scoped_value(_global_contextual_overrides, var_name)
+  return (_global_contextual_overrides.get() or {}).get(var_name)
 
 
 def contextual_value(var_name: str, default: Any = RAISE_IF_HAS_ERROR) -> Any:
@@ -118,10 +134,17 @@ def contextual_value(var_name: str, default: Any = RAISE_IF_HAS_ERROR) -> Any:
 
 def all_contextual_values() -> dict[str, Any]:
   """Returns all values provided from `pg.contextual_override` in scope."""
-  overrides = getattr(
-      _global_contextual_overrides, _TLS_KEY_CONTEXTUAL_OVERRIDES, {}
-  )
+  overrides = _global_contextual_overrides.get() or {}
   return {k: v.value for k, v in overrides.items()}
+
+
+def _merge_overrides(previous_values, variables):
+  current_values = dict(previous_values)
+  for k, v in variables.items():
+    old_v = current_values.get(k)
+    if not old_v or not old_v.cascade:
+      current_values[k] = v
+  return current_values
 
 
 @contextlib.contextmanager
@@ -130,12 +153,7 @@ def contextual_scope(
 ) -> Iterator[dict[str, ContextualOverride]]:
   """Context manager to set variables within a scope."""
   previous_values = getattr(tls, _TLS_KEY_CONTEXTUAL_OVERRIDES, {})
-  current_values = dict(previous_values)
-  for k, v in variables.items():
-    old_v = current_values.get(k, None)
-    if old_v and old_v.cascade:
-      v = old_v
-    current_values[k] = v
+  current_values = _merge_overrides(previous_values, variables)
   try:
     setattr(tls, _TLS_KEY_CONTEXTUAL_OVERRIDES, current_values)
     yield current_values

@@ -84,6 +84,32 @@ class ContextualTest(unittest.TestCase):
           [3]
       )
 
+  def test_overlapping_async_overrides(self):
+    async def run():
+      entered = asyncio.Event()
+      release = asyncio.Event()
+
+      async def first():
+        with contextual.contextual_override(x=1):
+          await entered.wait()
+          observed = contextual.all_contextual_values()
+        release.set()
+        return observed
+
+      async def second():
+        with contextual.contextual_override(x=2):
+          entered.set()
+          await release.wait()
+          return contextual.contextual_value('x')
+
+      with contextual.contextual_override(x=0, inherited=3):
+        results = await asyncio.gather(first(), second())
+        self.assertEqual(results, [{'x': 1, 'inherited': 3}, 2])
+        self.assertEqual(contextual.contextual_value('x'), 0)
+      self.assertEqual(contextual.all_contextual_values(), {})
+
+    asyncio.run(run())
+
   def test_with_contextual_override_async_func(self):
     async def func(i):
       del i
