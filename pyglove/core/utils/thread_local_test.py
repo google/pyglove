@@ -82,6 +82,20 @@ class ThreadLocalTest(unittest.TestCase):
       return _fn
     self.assert_thread_func([thread_fun(i) for i in range(5)], 2)
 
+  def test_value_scope_allows_deleting_temporary_key(self):
+    key = 'temporary'
+    with self.assertRaisesRegex(RuntimeError, 'original'):
+      with thread_local.thread_local_value_scope(key, 1, None):
+        thread_local.thread_local_del(key)
+        raise RuntimeError('original')
+    self.assertFalse(thread_local.thread_local_has(key))
+
+    with thread_local.thread_local_value_scope(key, 2, None):
+      with thread_local.thread_local_value_scope(key, 3, None):
+        thread_local.thread_local_del(key)
+      self.assertEqual(thread_local.thread_local_get(key), 2)
+    self.assertFalse(thread_local.thread_local_has(key))
+
   def test_thread_local_arg_scope(self):
     with thread_local.thread_local_arg_scope('arg_scope', x=1, y=2):
       self.assertEqual(
