@@ -93,7 +93,7 @@ class ContextualTest(unittest.TestCase):
     with contextual.contextual_override(x=2):
       gen = scoped()
       self.assertEqual(contextvars.copy_context().run(next, gen), 1)
-      gen.close()
+      contextvars.copy_context().run(gen.close)
       self.assertEqual(contextual.contextual_value('x'), 2)
     self.assertEqual(contextual.all_contextual_values(), {})
 
