@@ -13,6 +13,7 @@
 # limitations under the License.
 import asyncio
 import concurrent.futures
+import contextvars
 import unittest
 from pyglove.core.utils import contextual
 
@@ -83,6 +84,44 @@ class ContextualTest(unittest.TestCase):
           list(pool.map(contextual.with_contextual_override(func), range(1))),
           [3]
       )
+
+  def test_generator_closed_in_another_context(self):
+    def scoped():
+      with contextual.contextual_override(x=1):
+        yield contextual.contextual_value('x')
+
+    with contextual.contextual_override(x=2):
+      gen = scoped()
+      self.assertEqual(contextvars.copy_context().run(next, gen), 1)
+      contextvars.copy_context().run(gen.close)
+      self.assertEqual(contextual.contextual_value('x'), 2)
+    self.assertEqual(contextual.all_contextual_values(), {})
+
+  def test_overlapping_async_overrides(self):
+    async def run():
+      entered = asyncio.Event()
+      release = asyncio.Event()
+
+      async def first():
+        with contextual.contextual_override(x=1):
+          await entered.wait()
+          observed = contextual.all_contextual_values()
+        release.set()
+        return observed
+
+      async def second():
+        with contextual.contextual_override(x=2):
+          entered.set()
+          await release.wait()
+          return contextual.contextual_value('x')
+
+      with contextual.contextual_override(x=0, inherited=3):
+        results = await asyncio.gather(first(), second())
+        self.assertEqual(results, [{'x': 1, 'inherited': 3}, 2])
+        self.assertEqual(contextual.contextual_value('x'), 0)
+      self.assertEqual(contextual.all_contextual_values(), {})
+
+    asyncio.run(run())
 
   def test_with_contextual_override_async_func(self):
     async def func(i):
