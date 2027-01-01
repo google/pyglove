@@ -37,6 +37,12 @@ class TimeItTest(unittest.TestCase):
     self.assertFalse(tc.end())
     self.assertEqual(tc.elapse, elapse1)
 
+    # Reusing the same context starts a fresh measurement.
+    tc.start()
+    self.assertFalse(tc.has_ended)
+    self.assertTrue(tc.end())
+    self.assertGreaterEqual(tc.elapse, 0)
+
   def test_timeit(self):
     with timing.timeit('node') as t:
       self.assertEqual(t.name, 'node')
@@ -92,6 +98,47 @@ class TimeItTest(unittest.TestCase):
     status2 = json_conversion.from_json(json_dict)
     self.assertIsNot(status2, status)
     self.assertEqual(status2, status)
+
+  def test_reuse_resets_children_and_parent(self):
+    request = timing.TimeIt('request')
+    step = timing.TimeIt('step')
+    with request:
+      with step:
+        with timing.TimeIt('load'):
+          pass
+
+    self.assertEqual([c.name for c in step.children], ['load'])
+
+    with step:
+      self.assertEqual(step.children, [])
+      with timing.TimeIt('fetch'):
+        pass
+      self.assertEqual([c.name for c in step.children], ['fetch'])
+
+    self.assertEqual([c.name for c in request.children], ['step'])
+    with timing.TimeIt('other') as other:
+      self.assertEqual(other.children, [])
+    self.assertEqual([c.name for c in request.children], ['step'])
+
+  def test_reuse_resets_child_error_counts(self):
+    t = timing.TimeIt('step')
+    summary = timing.TimeIt.StatusSummary()
+    for i in range(3):
+      if i == 0:
+        with self.assertRaises(ValueError):
+          with t:
+            with timing.TimeIt('fetch'):
+              raise ValueError('fetch failed')
+      else:
+        with t:
+          with timing.TimeIt('fetch'):
+            pass
+      summary.aggregate(t.status())
+
+    entry = summary.breakdown['step.fetch']
+    self.assertEqual(entry.num_started, 3)
+    self.assertEqual(entry.num_ended, 3)
+    self.assertEqual(entry.num_failed, 1)
 
   def test_timeit_with_error(self):
     with self.assertRaises(ValueError):
