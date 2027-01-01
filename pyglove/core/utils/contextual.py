@@ -55,7 +55,12 @@ def _override_scope(variables):
   try:
     yield current
   finally:
-    _global_contextual_overrides.reset(token)
+    try:
+      _global_contextual_overrides.reset(token)
+    except ValueError:
+      # A generator can be finalized in another context. Its token cannot
+      # restore the original context here. Leave the finalizer's scope intact.
+      pass
 
 
 def contextual_override(
@@ -67,6 +72,8 @@ def contextual_override(
   """Context manager to provide contextual values under a scope.
 
   Async tasks inherit overrides at creation and can nest independent scopes.
+  Close generators in the context that started them to restore its overrides.
+  For early exits from async iteration, use `contextlib.aclosing`.
   To propagate contextual values to other threads, obtain
   a wrapper function for a user function using
   `pg.with_contextual_override(func)`.
