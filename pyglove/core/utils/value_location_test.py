@@ -656,6 +656,19 @@ class KeyPathSetTest(unittest.TestCase):
     )
     self.assertEqual(list(s1), ['a.b', '[1].x', ''])
 
+  def test_rebase_empty_set(self):
+    paths = KeyPathSet()
+    paths.rebase('a.b')
+    self.assertFalse(paths)
+    self.assertEqual(paths, KeyPathSet())
+    self.assertFalse(paths.has_prefix('a'))
+    self.assertIsNone(paths.subtree('a.b'))
+
+    # A set containing the root path is distinct from an empty set.
+    paths.add('')
+    paths.rebase('a.b')
+    self.assertEqual(paths, KeyPathSet(['a.b']))
+
   def test_rebase(self):
     s1 = KeyPathSet(['x.y', 'y', 'y.z.w'])
     s1.rebase('a.b.')
