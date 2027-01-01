@@ -158,6 +158,7 @@ class TimeIt:
     self._start_time = time.time()
     self._end_time = None
     self._error = None
+    self._child_contexts = []
 
   def end(self, error: Optional[BaseException] = None) -> bool:
     """Ends timing."""
@@ -227,6 +228,7 @@ class TimeIt:
     return result
 
   def __enter__(self):
+    self._parent = None
     parent = thread_local.thread_local_get('__timing_context__', None)
     if parent is not None:
       parent.add(self)
